@@ -122,4 +122,3 @@ capability state.
 Do not implement database adapters, scanners, filesystem backup, staging,
 deployment, rollback, monitoring, WordPress/WooCommerce support, or customer
 production onboarding inside Spec 016.
-

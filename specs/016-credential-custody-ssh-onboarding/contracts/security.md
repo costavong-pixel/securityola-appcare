@@ -55,4 +55,3 @@ Before protected merge, Luna reviews actual source and Terra reviews the
 trust boundary independently. Codex Security must run a diff scan against the
 exact branch range. If a finding is fixed, the scan and all exact-head
 evidence are regenerated.
-

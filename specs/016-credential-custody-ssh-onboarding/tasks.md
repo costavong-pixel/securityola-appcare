@@ -81,4 +81,3 @@
 - [ ] T016-49 Create protected PR with exact evidence and sanitized report.
 - [ ] T016-50 Merge only after exact-head evidence and all approvals pass.
 - [ ] T016-51 Verify protected main and update the master issue.
-

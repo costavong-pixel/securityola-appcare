@@ -168,4 +168,3 @@ non-real evidence class causes rejection/downgrade.
 - Test fixtures use sentinel values that are asserted absent from logs,
   evidence, worker packets, and process arguments.
 - Public reports contain only presence/status/reference metadata.
-

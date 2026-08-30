@@ -77,4 +77,3 @@ header, raw command line, or unredacted remote output.
 - restart: reload durable lifecycle state and re-check revocation/expiry;
 - any code change after evidence: invalidate exact-head evidence and rerun
   the affected gates.
-

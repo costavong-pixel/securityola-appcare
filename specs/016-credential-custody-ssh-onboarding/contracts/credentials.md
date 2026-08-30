@@ -94,4 +94,3 @@ sentinel is absent from:
 - worker/model packets;
 - subprocess arguments and shell history;
 - checkpoints, receipts, reports, and GitHub payloads.
-

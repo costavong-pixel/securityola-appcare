@@ -123,4 +123,3 @@ Before implementation is approved, re-check current:
 - supported SSH library/provider versions;
 - CI and Codex Security tool availability;
 - owner authorization scope for any live read-only acceptance.
-

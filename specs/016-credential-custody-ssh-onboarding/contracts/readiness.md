@@ -110,4 +110,3 @@ An application-scoped production action, when a later phase supports it,
 requires persisted exact-scope approval, a valid preproduction receipt,
 rollback evidence, and a separate owner-only authorization. Credential
 resolution alone can never authorize production.
-

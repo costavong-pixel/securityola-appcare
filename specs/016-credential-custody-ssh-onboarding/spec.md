@@ -1,9 +1,9 @@
 # Spec 016 — Credential Custody and SSH Onboarding
 
-**Status:** DOCUMENTED  
-**Phase:** P02  
-**Predecessor:** P01 blueprint and enforcement (protected main `31f14f483c750387c419dadb7ac5f2b08a8c7277`)  
-**Related capability:** Spec 014 generic Linux/SSH `CONNECT` and `INVENTORY`  
+**Status:** DOCUMENTED
+**Phase:** P02
+**Predecessor:** P01 blueprint and enforcement (protected main `31f14f483c750387c419dadb7ac5f2b08a8c7277`)
+**Related capability:** Spec 014 generic Linux/SSH `CONNECT` and `INVENTORY`
 **Readiness authority:** Spec 013 readiness evaluator
 
 ## 1. Purpose
@@ -361,4 +361,3 @@ authorization for a one-time remote key installation, DNS/billing/legal
 decisions, irreversible customer data changes, and first customer production
 write. Routine code, test, CI, documentation, and protected PR operations do
 not require owner interaction.
-
