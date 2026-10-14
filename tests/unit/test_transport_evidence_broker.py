@@ -12,11 +12,6 @@ from typing import Any, cast
 
 import pytest
 
-from appcare.connectors.live_inventory_attestor import (
-    ATTESTOR_MAX_EVIDENCE_BYTES,
-    SqliteAttestorReplayLedger,
-    TrustedOperationEvidence,
-)
 from appcare.connectors.linux_ssh_contracts import (
     EvidenceClass,
     InventoryRecord,
@@ -27,11 +22,15 @@ from appcare.connectors.linux_ssh_contracts import (
     RemoteExecutionResult,
     SqliteOperationLedger,
 )
-from appcare.readiness.contracts import ReadinessValidationError
+from appcare.connectors.live_inventory_attestor import (
+    SqliteAttestorReplayLedger,
+    TrustedOperationEvidence,
+)
 from appcare.connectors.transport_evidence_broker import (
     TransportEvidenceBrokerError,
     TrustedOperationEvidenceBroker,
 )
+from appcare.readiness.contracts import ReadinessValidationError
 
 NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 KEY = b"broker-host-key"
@@ -315,10 +314,9 @@ def test_symlink_unsafe_mode_and_size_boundaries_fail_closed(tmp_path: Path) -> 
                 evidence_path=unsafe_parent / "evidence.json",
             )
 
-    broker, snapshot = (
-        _broker(tmp_path / "bounded") if (tmp_path / "bounded").mkdir() is None else (None, None)
-    )
-    assert broker is not None and snapshot is not None
+    bounded_root = tmp_path / "bounded"
+    bounded_root.mkdir()
+    broker, snapshot = _broker(bounded_root)
     bounded = TrustedOperationEvidenceBroker(
         snapshot.target,
         operation_ledger=SqliteOperationLedger(tmp_path / "bounded-ledger.db"),
