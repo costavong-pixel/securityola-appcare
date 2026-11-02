@@ -24,16 +24,35 @@ _REFERENCE = re.compile(
     r"^(?:vault|secret|appcare-secret)://[a-z0-9][a-z0-9._/-]{2,240}$",
     re.IGNORECASE,
 )
-_JWT = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
-_JWT_LIKE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-_TOKEN_PREFIX = re.compile(
-    r"(?:gh[oprus]_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{8,}",
-    re.IGNORECASE,
+CREDENTIAL_IDENTIFIER_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+CREDENTIAL_TOKEN_PREFIXES_BYTES = (
+    b"gho_",
+    b"ghp_",
+    b"ghr_",
+    b"ghu_",
+    b"ghs_",
+    b"github_pat_",
+    b"xoxb-",
+    b"xoxa-",
+    b"xoxp-",
+    b"xoxr-",
+    b"xoxs-",
+    b"sk-",
 )
+CREDENTIAL_JWT_PATTERN_BYTES = rb"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+CREDENTIAL_TOKEN_PATTERN_BYTES = (
+    rb"(?:" + b"|".join(CREDENTIAL_TOKEN_PREFIXES_BYTES) + rb")[A-Za-z0-9_-]{8,}"
+)
+CREDENTIAL_VALUE_PATTERN_BYTES = (
+    rb"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|https?://[^\s/:]+:[^\s@]+@|"
+    + CREDENTIAL_TOKEN_PATTERN_BYTES
+    + rb"|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~-]{20,})"
+)
+_JWT = re.compile(r"^(?:" + CREDENTIAL_JWT_PATTERN_BYTES.decode("ascii") + r")$")
+_JWT_LIKE = re.compile(CREDENTIAL_JWT_PATTERN_BYTES.decode("ascii"))
+_TOKEN_PREFIX = re.compile(CREDENTIAL_TOKEN_PATTERN_BYTES.decode("ascii"), re.IGNORECASE)
 _CREDENTIAL_VALUE = re.compile(
-    r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|https?://[^\s/:]+:[^\s@]+@|"
-    r"(?:gh[oprus]_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{8,}|"
-    r"\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~-]{20,})",
+    CREDENTIAL_VALUE_PATTERN_BYTES.decode("ascii"),
     re.IGNORECASE,
 )
 _SECRET_KEY = re.compile(

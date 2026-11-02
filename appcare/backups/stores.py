@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import errno
+import hashlib
 import json
 import os
 import stat
+import sys
+import uuid
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,6 +34,33 @@ from .models import (
     VaultReceipt,
 )
 from .paths import BackupFilesystemBoundary
+
+if os.name == "posix":
+    import fcntl
+
+_MAX_MANIFEST_BYTES = 1024 * 1024
+_MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
+_MAX_BINDING_BYTES = 4096
+_MAX_KEY_SCAN_ENTRIES = 10_000
+# Leading dot cannot collide with a public job ID (validated path segment).
+_KEY_RESERVATION_PARTS = ("jobs", ".vault-idempotency")
+
+
+def _rename_noreplace(source: int, name: str, destination: int, final: str) -> None:
+    """Linux atomic publication; never fall back to a clobbering rename."""
+    if sys.platform != "linux":
+        raise VaultError("durable vault publication requires Linux renameat2")
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise VaultError("atomic no-replace publication is unavailable") from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(source, os.fsencode(name), destination, os.fsencode(final), 1) != 0:
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise FileExistsError(code, "vault entry already exists")
+        raise OSError(code, "atomic no-replace publication failed")
 
 
 class VaultError(RuntimeError):
@@ -88,6 +120,9 @@ def _directory_descriptor(
                     os.mkdir(part, 0o700, dir_fd=descriptor)
                 except FileExistsError:
                     pass
+                # Persist every new ancestor, including on a retry following
+                # an earlier interrupted mkdir/fsync. File fsync is insufficient.
+                os.fsync(descriptor)
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
@@ -101,6 +136,8 @@ def _directory_descriptor(
                     raise VaultError("untrusted vault ancestry")
             elif info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise VaultError("vault directories require private owner permissions")
+        if create:
+            os.fsync(descriptor)
         yield descriptor
     except OSError as exc:
         raise VaultError("unsafe or unavailable vault directory") from exc
@@ -151,11 +188,14 @@ class _DescriptorPath:
         info = self._stat()
         return info is not None and stat.S_ISREG(info.st_mode)
 
-    def read_bytes(self) -> bytes:
+    def read_bytes(self, *, max_bytes: int = _MAX_MANIFEST_BYTES) -> bytes:
         with _directory_descriptor(self.root, self.parts[:-1]) as parent:
-            descriptor = os.open(
-                self.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
-            )
+            try:
+                descriptor = os.open(
+                    self.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+                )
+            except FileNotFoundError as exc:
+                raise VaultError("backup artifact file is missing") from exc
             with os.fdopen(descriptor, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if (
@@ -165,7 +205,14 @@ class _DescriptorPath:
                     or info.st_nlink != 1
                 ):
                     raise VaultError("unsafe vault artifact file")
-                return stream.read()
+                if not 0 <= info.st_size <= max_bytes:
+                    raise VaultError("persisted backup artifact exceeds size limit")
+                # fstat is only an early rejection. A file growing after it
+                # must never turn a corrupt artifact into an unbounded read.
+                payload = stream.read(max_bytes + 1)
+                if len(payload) > max_bytes:
+                    raise VaultError("persisted backup artifact exceeds size limit")
+                return payload
 
     def read_text(self, *, encoding: str) -> str:
         return self.read_bytes().decode(encoding)
@@ -180,6 +227,8 @@ class _DescriptorPath:
             )
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
 
     def unlink(self) -> None:
         with _directory_descriptor(self.root, self.parts[:-1]) as parent:
@@ -352,7 +401,9 @@ class FilesystemImmutableVault:
     authoritative off-site storage.
     """
 
-    _SNAPSHOT_FILES = frozenset({"envelope.json", "artifact.sha256"})
+    _SNAPSHOT_FILES = frozenset(
+        {"manifest.json", "envelope.json", "artifact.sha256", "binding.json"}
+    )
 
     def __init__(
         self,
@@ -363,6 +414,7 @@ class FilesystemImmutableVault:
             raise ValueError("filesystem vault is only for the isolated test provider")
         self.destination = destination
         self.filesystem = filesystem
+        self._idempotency: dict[str, tuple[str, str, str, str | None]] = {}
         self._root_descriptor: int | None = None
         if os.name == "posix":
             anchor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -389,7 +441,6 @@ class FilesystemImmutableVault:
                     pass
         else:
             self.filesystem.ensure_data_dirs()
-        self._memory = InMemoryImmutableVault(destination)
 
     def _vault_path(self, path: Path) -> Path | _DescriptorPath:
         if self._root_descriptor is None:
@@ -465,38 +516,18 @@ class FilesystemImmutableVault:
         except BackupBoundaryError as exc:
             raise VaultError(str(exc)) from exc
 
-    def _read_artifact(
+    def _decode_artifact(
         self,
-        backup_id: str,
+        manifest_bytes: bytes,
+        envelope_bytes: bytes,
+        digest_bytes: bytes,
         *,
+        backup_id: str,
         tenant_id: str,
         application_id: str,
-        target_reference: str | None,
+        target_reference: str,
     ) -> BackupArtifact:
-        required_target_reference = self._require_target_reference(target_reference)
-        scope = _scope(backup_id, tenant_id, application_id, required_target_reference)
-        backup_id, tenant_id, application_id = scope[2], scope[0], scope[1]
-        target_reference = self._require_target_reference(scope[3])
-        directory = self._artifact_dir(backup_id, tenant_id, application_id, target_reference)
-        manifest_path = self._manifest_path(backup_id, tenant_id, application_id, target_reference)
-        envelope_path = self._artifact_file(
-            backup_id,
-            tenant_id,
-            application_id,
-            "envelope.json",
-            target_reference,
-        )
-        digest_path = self._artifact_file(
-            backup_id,
-            tenant_id,
-            application_id,
-            "artifact.sha256",
-            target_reference,
-        )
-        if not directory.is_dir() or not manifest_path.is_file():
-            raise VaultError("backup artifact not found")
         try:
-            manifest_bytes = manifest_path.read_bytes()
             manifest_data = json.loads(manifest_bytes.decode("utf-8"))
             target_data = manifest_data["target"]
             destination_data = manifest_data["destination"]
@@ -541,15 +572,21 @@ class FilesystemImmutableVault:
                 manifest_data["rpo_target_seconds"],
                 manifest_data["rto_target_seconds"],
             )
-            envelope_data = json.loads(envelope_path.read_text(encoding="utf-8"))
+            envelope_data = json.loads(envelope_bytes.decode("utf-8"))
             envelope = EncryptedEnvelope(
                 envelope_data["algorithm"],
                 envelope_data["key_reference"],
                 base64.b64decode(envelope_data["nonce"], validate=True),
                 base64.b64decode(envelope_data["ciphertext"], validate=True),
             )
-            artifact_digest = digest_path.read_text(encoding="ascii").strip()
-            return BackupArtifact(manifest, manifest_bytes, envelope, artifact_digest)
+            artifact_digest = digest_bytes.decode("ascii")
+            artifact = BackupArtifact(manifest, manifest_bytes, envelope, artifact_digest)
+            if manifest.backup_id != backup_id:
+                raise VaultError("backup artifact ID mismatch")
+            self._validate_artifact(artifact)
+            if envelope.canonical_bytes() != envelope_bytes:
+                raise VaultError("backup envelope is not canonical")
+            return artifact
         except VaultError:
             raise
         except (
@@ -562,61 +599,414 @@ class FilesystemImmutableVault:
         ) as exc:
             raise VaultError("persisted backup artifact is malformed") from exc
 
+    def _validate_artifact(self, artifact: BackupArtifact) -> None:
+        manifest = artifact.manifest
+        if (
+            len(artifact.manifest_bytes) > _MAX_MANIFEST_BYTES
+            or len(artifact.envelope.ciphertext) > _MAX_ENVELOPE_BYTES
+            or len(artifact.envelope.canonical_bytes()) > _MAX_ENVELOPE_BYTES
+        ):
+            raise VaultError("backup artifact exceeds size limit")
+        if (
+            artifact.manifest_bytes != manifest.canonical_bytes()
+            or artifact.artifact_digest != artifact.computed_digest
+            or manifest.key_reference != artifact.envelope.key_reference
+            or manifest.encryption_algorithm != artifact.envelope.algorithm
+            or (
+                manifest.destination.provider,
+                manifest.destination.namespace,
+                manifest.destination.region,
+            )
+            != (self.destination.provider, self.destination.namespace, self.destination.region)
+        ):
+            raise VaultError("backup artifact integrity or destination mismatch")
+
+    @contextmanager
+    def _locked(self) -> Iterator[int]:
+        # Windows has no implementation of this durability/descriptor contract.
+        # Keep reads/writes explicit and fail closed, rather than claiming that
+        # the legacy Path fallback provides Linux publication guarantees.
+        if self._root_descriptor is None or sys.platform != "linux":
+            raise VaultError("durable vault operations require Linux renameat2")
+        # An independent open description is essential: dup() would share flock
+        # ownership and allow threads using this instance to bypass exclusion.
+        descriptor = os.open(
+            ".",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=self._root_descriptor,
+        )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with _directory_descriptor(descriptor, ()):
+                yield descriptor
+        except OSError as exc:
+            raise VaultError("vault operation could not be durably completed") from exc
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def _locations(
+        self,
+        root: int,
+        scope: tuple[str, str, str, str | None],
+        *,
+        create: bool = False,
+    ) -> Iterator[tuple[int, int, str]]:
+        tenant, application, backup, target = scope
+        required_target = self._require_target_reference(target)
+        snapshot = self._artifact_dir(backup, tenant, application, required_target)
+        marker = self._manifest_path(backup, tenant, application, required_target)
+        if not isinstance(snapshot, _DescriptorPath) or not isinstance(marker, _DescriptorPath):
+            raise VaultError("descriptor-relative vault is required")
+        with (
+            _directory_descriptor(root, snapshot.parts[:-1], create=create) as snapshots,
+            _directory_descriptor(root, marker.parts[:-1], create=create) as manifests,
+        ):
+            yield snapshots, manifests, marker.parts[-1]
+
+    @staticmethod
+    def _binding(artifact: BackupArtifact, key_digest: str) -> bytes:
+        target = artifact.manifest.target
+        return json.dumps(
+            {
+                "version": 1,
+                "scope": [
+                    target.tenant_id,
+                    target.application_id,
+                    artifact.manifest.backup_id,
+                    target.target_reference,
+                ],
+                "artifact_digest": artifact.artifact_digest,
+                "idempotency_sha256": key_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+
+    @staticmethod
+    def _decode_binding(
+        binding: bytes,
+    ) -> tuple[tuple[str, str, str, str | None], str, str]:
+        try:
+            data = json.loads(binding)
+            if (
+                not isinstance(data, dict)
+                or set(data) != {"version", "scope", "artifact_digest", "idempotency_sha256"}
+                or type(data["version"]) is not int
+                or data["version"] != 1
+                or not isinstance(data["scope"], list)
+                or len(data["scope"]) != 4
+                or not all(isinstance(value, str) for value in data["scope"])
+            ):
+                raise ValueError("invalid binding fields")
+            tenant, application, backup, target = data["scope"]
+            scope = _scope(backup, tenant, application, target)
+            for name in ("artifact_digest", "idempotency_sha256"):
+                value = data[name]
+                if (
+                    not isinstance(value, str)
+                    or len(value) != 64
+                    or any(byte not in "0123456789abcdef" for byte in value)
+                ):
+                    raise ValueError("invalid binding digest")
+            if binding != json.dumps(
+                data, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii"):
+                raise ValueError("noncanonical binding")
+            return scope, data["artifact_digest"], data["idempotency_sha256"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise VaultError("persisted backup binding is malformed") from exc
+
+    def _check_key_collisions(self, root: int, key_digest: str, binding: bytes) -> None:
+        """Bootstrap older final snapshots without trusting a new empty index.
+
+        Walk exactly the four namespace levels, lazily and with a hard global
+        entry budget. Only bounded binding metadata is read. Unsafe, malformed
+        or over-budget state denies the put; stages never claim keys here.
+        """
+        remaining = _MAX_KEY_SCAN_ENTRIES
+
+        def visit(directory: int, parts: tuple[str, ...]) -> None:
+            nonlocal remaining
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise VaultError("vault key collision scan exceeds entry limit")
+                    try:
+                        validate_path_segment(entry.name, field="vault key scan entry")
+                    except BackupBoundaryError as exc:
+                        raise VaultError("unsafe vault key scan entry") from exc
+                    child_parts = (*parts, entry.name)
+                    with _directory_descriptor(directory, (entry.name,)) as child:
+                        if len(child_parts) < 4:
+                            visit(child, child_parts)
+                            continue
+                        saved = _DescriptorPath(child, ("binding.json",)).read_bytes(
+                            max_bytes=_MAX_BINDING_BYTES
+                        )
+                        scope, _, saved_key = self._decode_binding(saved)
+                        expected = self._artifact_dir(
+                            scope[2], scope[0], scope[1], self._require_target_reference(scope[3])
+                        )
+                        if not isinstance(expected, _DescriptorPath) or expected.parts != (
+                            "snapshots",
+                            *child_parts,
+                        ):
+                            raise VaultError("persisted backup binding scope mismatch")
+                        if saved_key == key_digest and saved != binding:
+                            raise DuplicateArtifactError(
+                                "idempotency key already belongs to another artifact or scope"
+                            )
+
+        with _directory_descriptor(root, ("snapshots",)) as snapshots:
+            visit(snapshots, ())
+
+    def _reserve_key(self, root: int, stage: int, key_digest: str, binding: bytes) -> None:
+        # Publish a full fsynced record atomically. Direct writes to the final
+        # O_EXCL filename could leave an unreadable partial reservation after a
+        # crash. Claims persist even after deletion and are never rolled back.
+        with _directory_descriptor(root, _KEY_RESERVATION_PARTS, create=True) as reservations:
+            name = key_digest + ".json"
+            _write_private(_DescriptorPath(stage, ("reservation.json",)), binding)
+            os.fsync(stage)
+            try:
+                _rename_noreplace(stage, "reservation.json", reservations, name)
+            except FileExistsError:
+                saved = _DescriptorPath(reservations, (name,)).read_bytes(
+                    max_bytes=_MAX_BINDING_BYTES
+                )
+                self._decode_binding(saved)
+                if saved != binding:
+                    raise DuplicateArtifactError(
+                        "idempotency key reservation conflicts with artifact or scope"
+                    ) from None
+            self._sync_private_file(reservations, name)
+            os.fsync(reservations)
+            os.fsync(stage)
+            with _directory_descriptor(root, _KEY_RESERVATION_PARTS) as current:
+                left, right = os.fstat(reservations), os.fstat(current)
+                if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino):
+                    raise VaultError("vault key reservation parent changed")
+
+    def _read_snapshot(
+        self,
+        descriptor: int,
+        scope: tuple[str, str, str, str | None],
+    ) -> tuple[BackupArtifact, bytes]:
+        if set(os.listdir(descriptor)) != self._SNAPSHOT_FILES:
+            raise VaultError("persisted backup snapshot is incomplete or malformed")
+        tenant, application, backup, target = scope
+        artifact = self._decode_artifact(
+            _DescriptorPath(descriptor, ("manifest.json",)).read_bytes(),
+            _DescriptorPath(descriptor, ("envelope.json",)).read_bytes(
+                max_bytes=_MAX_ENVELOPE_BYTES
+            ),
+            _DescriptorPath(descriptor, ("artifact.sha256",)).read_bytes(max_bytes=64),
+            backup_id=backup,
+            tenant_id=tenant,
+            application_id=application,
+            target_reference=self._require_target_reference(target),
+        )
+        binding = _DescriptorPath(descriptor, ("binding.json",)).read_bytes(
+            max_bytes=_MAX_BINDING_BYTES
+        )
+        _, _, key_digest = self._decode_binding(binding)
+        if binding != self._binding(artifact, key_digest):
+            raise VaultError("persisted backup binding scope or digest mismatch")
+        return artifact, binding
+
+    @staticmethod
+    def _sync_private_file(directory: int, name: str) -> None:
+        file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(file)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise VaultError("unsafe vault artifact file")
+            os.fsync(file)
+        finally:
+            os.close(file)
+
+    @staticmethod
+    def _sync_snapshot(descriptor: int) -> None:
+        for name in FilesystemImmutableVault._SNAPSHOT_FILES:
+            FilesystemImmutableVault._sync_private_file(descriptor, name)
+        os.fsync(descriptor)
+
+    @contextmanager
+    def _stage(self, root: int) -> Iterator[int]:
+        # Abandoned stages are ignored forever; no age-based deletion can
+        # accidentally collect another writer's active work.
+        with _directory_descriptor(root, ("staging",), create=True) as staging:
+            name = "put-" + uuid.uuid4().hex
+            os.mkdir(name, 0o700, dir_fd=staging)
+            with _directory_descriptor(staging, (name,)) as stage:
+                identity = os.fstat(stage)
+                snapshot_identity: tuple[int, int] | None = None
+                try:
+                    os.mkdir("snapshot", 0o700, dir_fd=stage)
+                    with _directory_descriptor(stage, ("snapshot",)) as snapshot:
+                        info = os.fstat(snapshot)
+                        snapshot_identity = (info.st_dev, info.st_ino)
+                    yield stage
+                finally:
+                    # Only remove this writer's still-attached stage. In
+                    # particular an exception immediately AFTER rename must
+                    # never clean the now-published snapshot through its fd.
+                    try:
+                        current = os.stat(name, dir_fd=staging, follow_symlinks=False)
+                        if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                            raise VaultError("stage identity changed")
+                        with _directory_descriptor(stage, ("snapshot",)) as snapshot:
+                            info = os.fstat(snapshot)
+                            if (info.st_dev, info.st_ino) != snapshot_identity:
+                                raise VaultError("staged snapshot identity changed")
+                            for child in self._SNAPSHOT_FILES:
+                                try:
+                                    os.unlink(child, dir_fd=snapshot)
+                                except FileNotFoundError:
+                                    pass
+                        os.rmdir("snapshot", dir_fd=stage)
+                    except (OSError, VaultError):
+                        pass
+                    for child in ("marker.json", "reservation.json"):
+                        try:
+                            os.unlink(child, dir_fd=stage)
+                        except FileNotFoundError:
+                            pass
+                    try:
+                        current = os.stat(name, dir_fd=staging, follow_symlinks=False)
+                        if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                            os.rmdir(name, dir_fd=staging)
+                            os.fsync(staging)
+                    except OSError:
+                        pass
+
     def put(self, artifact: BackupArtifact, *, idempotency_key: str) -> VaultReceipt:
-        tenant_id, application_id, backup_id, target_reference = _scope(
+        self._validate_artifact(artifact)
+        scope = _scope(
             artifact.manifest.backup_id,
             artifact.manifest.target.tenant_id,
             artifact.manifest.target.application_id,
             artifact.manifest.target.target_reference,
         )
-        target_reference = self._require_target_reference(target_reference)
-        path = self._artifact_dir(backup_id, tenant_id, application_id, target_reference)
-        manifest_path = self._manifest_path(backup_id, tenant_id, application_id, target_reference)
-        if path.exists() or manifest_path.exists():
-            existing = self._read_artifact(
-                backup_id,
-                tenant_id=tenant_id,
-                application_id=application_id,
-                target_reference=target_reference,
-            )
-            if existing.artifact_digest != artifact.artifact_digest:
-                raise DuplicateArtifactError("backup ID already belongs to another artifact")
+        self._require_target_reference(scope[3])
+        if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 200:
+            raise VaultError("idempotency key is invalid")
+        key_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        binding = self._binding(artifact, key_digest)
+        with self._locked() as root, self._locations(root, scope, create=True) as locations:
+            self._check_key_collisions(root, key_digest, binding)
+            if key_digest in self._idempotency and self._idempotency[key_digest] != scope:
+                raise DuplicateArtifactError("idempotency key already belongs to another backup")
+            snapshots, manifests, marker_name = locations
+            # A marker without its snapshot is corruption, not permission to
+            # replace anything. Presence is only a diagnostic; publication
+            # itself ALWAYS uses the kernel's no-replace operation.
+            try:
+                os.stat(marker_name, dir_fd=manifests, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                with _directory_descriptor(snapshots, (scope[2],)) as existing:
+                    saved, saved_binding = self._read_snapshot(existing, scope)
+                    if (
+                        saved != artifact
+                        or saved_binding != binding
+                        or _DescriptorPath(manifests, (marker_name,)).read_bytes()
+                        != saved.manifest_bytes
+                    ):
+                        raise DuplicateArtifactError("backup ID or idempotency binding conflicts")
+            with self._stage(root) as stage:
+                with _directory_descriptor(stage, ("snapshot",), create=True) as snapshot:
+                    for name, payload in (
+                        ("manifest.json", artifact.manifest_bytes),
+                        ("envelope.json", artifact.envelope.canonical_bytes()),
+                        ("artifact.sha256", artifact.artifact_digest.encode("ascii")),
+                        ("binding.json", binding),
+                    ):
+                        _write_private(_DescriptorPath(snapshot, (name,)), payload)
+                    os.fsync(snapshot)
+                    staged, staged_binding = self._read_snapshot(snapshot, scope)
+                    if staged != artifact or staged_binding != binding:
+                        raise VaultError("staged backup verification failed")
+                _write_private(_DescriptorPath(stage, ("marker.json",)), artifact.manifest_bytes)
+                os.fsync(stage)
+                self._reserve_key(root, stage, key_digest, binding)
+                idempotent = False
+                try:
+                    _rename_noreplace(stage, "snapshot", snapshots, scope[2])
+                except FileExistsError:
+                    idempotent = True
+                with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
+                    saved, saved_binding = self._read_snapshot(snapshot, scope)
+                    if saved != artifact or saved_binding != binding:
+                        raise DuplicateArtifactError("backup ID or idempotency binding conflicts")
+                    self._sync_snapshot(snapshot)
+                # Durable snapshot before a marker can make it readable.
+                os.fsync(snapshots)
+                os.fsync(stage)
+                try:
+                    _rename_noreplace(stage, "marker.json", manifests, marker_name)
+                except FileExistsError:
+                    if (
+                        _DescriptorPath(manifests, (marker_name,)).read_bytes()
+                        != artifact.manifest_bytes
+                    ):
+                        raise DuplicateArtifactError("backup commit marker conflicts") from None
+                marker_fd = os.open(
+                    marker_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=manifests
+                )
+                try:
+                    info = os.fstat(marker_fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1
+                        or info.st_uid != os.geteuid()
+                        or info.st_mode & 0o077
+                    ):
+                        raise VaultError("unsafe backup commit marker")
+                    os.fsync(marker_fd)
+                finally:
+                    os.close(marker_fd)
+                os.fsync(manifests)
+                os.fsync(stage)
+                # Pinning prevents a swapped parent from redirecting IO. It
+                # must also still be attached at its canonical namespace
+                # before returning a receipt for that namespace.
+                with self._locations(root, scope) as current:
+                    for held, attached in zip(locations[:2], current[:2], strict=True):
+                        left, right = os.fstat(held), os.fstat(attached)
+                        if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino):
+                            raise VaultError("vault publication parent changed")
+            self._idempotency[key_digest] = scope
             return VaultReceipt(
-                backup_id,
+                scope[2],
                 self.destination.provider,
-                f"filesystem://{self.destination.namespace}/{tenant_id}/"
-                f"{application_id}/{target_reference}/{backup_id}",
-                existing.artifact_digest,
-                existing.manifest.destination.retention_until,
-                idempotent=True,
+                f"filesystem://{self.destination.namespace}/{scope[0]}/{scope[1]}/{scope[3]}/{scope[2]}",
+                artifact.artifact_digest,
+                artifact.manifest.destination.retention_until,
+                idempotent=idempotent,
             )
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        manifest_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = self._artifact_dir(backup_id, tenant_id, application_id, target_reference)
-        manifest_path = self._manifest_path(backup_id, tenant_id, application_id, target_reference)
-        receipt = self._memory.put(artifact, idempotency_key=idempotency_key)
-        _write_private(manifest_path, artifact.manifest_bytes)
-        _write_private(
-            self._artifact_file(
-                backup_id,
-                tenant_id,
-                application_id,
-                "envelope.json",
-                target_reference,
-            ),
-            artifact.envelope.canonical_bytes(),
-        )
-        _write_private(
-            self._artifact_file(
-                backup_id,
-                tenant_id,
-                application_id,
-                "artifact.sha256",
-                target_reference,
-            ),
-            artifact.artifact_digest.encode("ascii"),
-        )
-        return receipt
+
+    def _read_committed(
+        self,
+        snapshots: int,
+        manifests: int,
+        marker_name: str,
+        scope: tuple[str, str, str, str | None],
+    ) -> BackupArtifact:
+        with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
+            artifact, _ = self._read_snapshot(snapshot, scope)
+            if _DescriptorPath(manifests, (marker_name,)).read_bytes() != artifact.manifest_bytes:
+                raise VaultError("backup commit marker mismatch")
+            return artifact
 
     def get(
         self,
@@ -626,12 +1016,10 @@ class FilesystemImmutableVault:
         application_id: str,
         target_reference: str | None,
     ) -> BackupArtifact:
-        return self._read_artifact(
-            backup_id,
-            tenant_id=tenant_id,
-            application_id=application_id,
-            target_reference=target_reference,
-        )
+        scope = _scope(backup_id, tenant_id, application_id, target_reference)
+        self._require_target_reference(scope[3])
+        with self._locked() as root, self._locations(root, scope) as locations:
+            return self._read_committed(*locations, scope)
 
     def delete(
         self,
@@ -642,33 +1030,18 @@ class FilesystemImmutableVault:
         target_reference: str | None,
         now: datetime,
     ) -> None:
-        tenant_id, application_id, backup_id, target_reference = _scope(
-            backup_id, tenant_id, application_id, target_reference
-        )
-        target_reference = self._require_target_reference(target_reference)
-        artifact = self._read_artifact(
-            backup_id,
-            tenant_id=tenant_id,
-            application_id=application_id,
-            target_reference=target_reference,
-        )
-        if _now(now) < _now(artifact.manifest.destination.retention_until):
-            raise RetentionLockedError("backup retention is still locked")
-        path = self._artifact_dir(backup_id, tenant_id, application_id, target_reference)
-        for name in self._SNAPSHOT_FILES:
-            child = self._artifact_file(
-                backup_id,
-                tenant_id,
-                application_id,
-                name,
-                target_reference,
-            )
-            if child.exists():
-                child.unlink()
-        manifest_path = self._manifest_path(backup_id, tenant_id, application_id, target_reference)
-        if manifest_path.exists():
-            manifest_path.unlink()
-        try:
-            path.rmdir()
-        except OSError as exc:
-            raise VaultError("backup artifact directory is not empty") from exc
+        scope = _scope(backup_id, tenant_id, application_id, target_reference)
+        self._require_target_reference(scope[3])
+        with self._locked() as root, self._locations(root, scope) as locations:
+            snapshots, manifests, marker_name = locations
+            artifact = self._read_committed(*locations, scope)
+            if _now(now) < _now(artifact.manifest.destination.retention_until):
+                raise RetentionLockedError("backup retention is still locked")
+            with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
+                os.unlink(marker_name, dir_fd=manifests)
+                os.fsync(manifests)
+                for name in self._SNAPSHOT_FILES:
+                    os.unlink(name, dir_fd=snapshot)
+                os.fsync(snapshot)
+            os.rmdir(scope[2], dir_fd=snapshots)
+            os.fsync(snapshots)

@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
+import stat
+import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+import appcare.backups.stores as stores
 from appcare.backups import (
     AesGcmEnvelopeEncryptor,
     BackupComponent,
@@ -380,6 +390,7 @@ def test_restore_rejects_path_traversal_before_vault_access(tmp_path: Path) -> N
     assert not (tmp_path / "outside").exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="durable vault requires Linux renameat2")
 def test_filesystem_vault_reads_persisted_artifact_after_reopen(tmp_path: Path) -> None:
     destination = _destination()
     filesystem = BackupFilesystemBoundary.for_test(tmp_path / "filesystem-boundary")
@@ -417,6 +428,7 @@ def test_filesystem_vault_reads_persisted_artifact_after_reopen(tmp_path: Path) 
     assert restored.manifest_bytes == restored.manifest.canonical_bytes()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="durable vault requires Linux renameat2")
 def test_filesystem_vault_preserves_target_reference_in_manifest(tmp_path: Path) -> None:
     destination = _destination()
     filesystem = BackupFilesystemBoundary.for_test(tmp_path / "target-reference-boundary")
@@ -454,6 +466,7 @@ def test_filesystem_vault_preserves_target_reference_in_manifest(tmp_path: Path)
     assert restored.manifest_bytes == restored.manifest.canonical_bytes()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="durable vault requires Linux renameat2")
 def test_filesystem_vault_rejects_foreign_tenant_scope(tmp_path: Path) -> None:
     destination = _destination()
     filesystem = BackupFilesystemBoundary.for_test(tmp_path / "tenant-boundary")
@@ -483,6 +496,7 @@ def test_filesystem_vault_rejects_foreign_tenant_scope(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="durable vault requires Linux renameat2")
 def test_filesystem_vault_namespaces_same_backup_id_by_target(tmp_path: Path) -> None:
     destination = _destination()
     filesystem = BackupFilesystemBoundary.for_test(tmp_path / "target-namespace-boundary")
@@ -551,6 +565,7 @@ def test_filesystem_vault_namespaces_same_backup_id_by_target(tmp_path: Path) ->
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="durable vault requires Linux renameat2")
 def test_vault_target_scope_rejects_cross_target_retrieval_and_restore(
     tmp_path: Path,
 ) -> None:
@@ -739,7 +754,8 @@ def test_vault_parent_swap_at_artifact_io_stays_on_pinned_directory(
     else:
         monkeypatch.setattr(os, "open", racing_open)
         if operation == "put":
-            vault.put(artifact, idempotency_key="fixture")
+            with pytest.raises(VaultError):
+                vault.put(artifact, idempotency_key="fixture")
         else:
             assert vault.get("backup-beta04-1", **scope).manifest_bytes == artifact.manifest_bytes
     assert swapped
@@ -814,3 +830,713 @@ def test_vault_rejects_unsafe_parent(tmp_path: Path, unsafe: str) -> None:
             application_id="appcare-test-app",
             target_reference="target-appcare-test",
         )
+
+
+_LINUX_VAULT = pytest.mark.skipif(
+    sys.platform != "linux", reason="requires Linux renameat2 and fsync"
+)
+_VAULT_SCOPE = dict(
+    tenant_id="tenant-appcare-1",
+    application_id="appcare-test-app",
+    target_reference="target-appcare-test",
+)
+
+
+def _fixture_artifact() -> BackupArtifact:
+    memory = InMemoryImmutableVault(_destination())
+    outcome = BackupCoordinator().create_backup(
+        _request(),
+        source=SyntheticAppSource(),
+        vault=memory,
+        encryptor=_encryptor(),
+        now=NOW,
+    )
+    assert outcome.healthy
+    return memory.get("backup-beta04-1", **_VAULT_SCOPE)
+
+
+def _snapshot_path(boundary: BackupFilesystemBoundary) -> Path:
+    return boundary.snapshot_path(
+        "tenant-appcare-1",
+        "appcare-test-app",
+        "backup-beta04-1",
+        target_reference="target-appcare-test",
+    )
+
+
+def _marker_path(boundary: BackupFilesystemBoundary) -> Path:
+    return boundary.manifest_path(
+        "tenant-appcare-1",
+        "appcare-test-app",
+        "backup-beta04-1",
+        target_reference="target-appcare-test",
+    )
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="non-Linux fail-closed behavior")
+def test_vault_non_linux_has_no_durability_fallback(tmp_path: Path) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    with pytest.raises(VaultError, match="require Linux"):
+        vault.put(_fixture_artifact(), idempotency_key="fixture")
+    assert not list((boundary.backup_root / "snapshots").iterdir())
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("timing", ["before", "after"])
+@pytest.mark.parametrize("write_number", range(1, 7))
+def test_vault_each_staged_write_failure_is_retryable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+    write_number: int,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    original = stores._write_private
+    calls = 0
+
+    def fail(path: Path | stores._DescriptorPath, payload: bytes) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == write_number and timing == "before":
+            raise OSError("synthetic staged write interruption")
+        original(path, payload)
+        if calls == write_number and timing == "after":
+            raise OSError("synthetic staged write interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stores, "_write_private", fail)
+        with pytest.raises(VaultError):
+            vault.put(artifact, idempotency_key="fixture")
+    assert not _snapshot_path(boundary).exists()
+    assert not _marker_path(boundary).exists()
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    assert not reopened.put(artifact, idempotency_key="fixture").idempotent
+    assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("timing", ["before", "after"])
+@pytest.mark.parametrize("rename_number", [1, 2, 3])
+def test_vault_rename_interruption_orphan_adoption_requires_exact_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+    rename_number: int,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    original = stores._rename_noreplace
+    calls = 0
+
+    def fail(source: int, name: str, destination: int, final: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == rename_number and timing == "before":
+            raise OSError("synthetic rename interruption")
+        original(source, name, destination, final)
+        if calls == rename_number and timing == "after":
+            raise OSError("synthetic rename interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stores, "_rename_noreplace", fail)
+        with pytest.raises(VaultError):
+            vault.put(artifact, idempotency_key="fixture")
+    orphan = _snapshot_path(boundary).exists()
+    if not _marker_path(boundary).exists():
+        with pytest.raises(VaultError):
+            vault.get("backup-beta04-1", **_VAULT_SCOPE)
+        with pytest.raises(VaultError):
+            vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8))
+    if orphan:
+        reopened = FilesystemImmutableVault(boundary, _destination())
+        with pytest.raises(stores.DuplicateArtifactError):
+            reopened.put(artifact, idempotency_key="different-job")
+        changed = BackupArtifact.build(
+            artifact.manifest, replace(artifact.envelope, ciphertext=b"synthetic")
+        )
+        with pytest.raises(stores.DuplicateArtifactError):
+            reopened.put(changed, idempotency_key="fixture")
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    assert reopened.put(artifact, idempotency_key="fixture").idempotent is orphan
+    assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_vault_every_fsync_failure_denies_receipt_and_allows_exact_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+) -> None:
+    artifact = _fixture_artifact()
+    reference = BackupFilesystemBoundary.for_test(tmp_path / "reference")
+    vault = FilesystemImmutableVault(reference, _destination())
+    original = os.fsync
+    count = 0
+
+    def count_sync(descriptor: int) -> None:
+        nonlocal count
+        count += 1
+        original(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", count_sync)
+        vault.put(artifact, idempotency_key="fixture")
+    # Includes every directory ancestor, each file, the seal, both rename
+    # parents, marker file/parent and stage cleanup. Cleanup fsync errors are
+    # permitted only after the durable marker; they do not affect the receipt.
+    for fail_at in range(1, count + 1):
+        boundary = BackupFilesystemBoundary.for_test(tmp_path / f"failure-{fail_at}")
+        vault = FilesystemImmutableVault(boundary, _destination())
+        calls = 0
+        failed = False
+        receipt: VaultReceipt | None = None
+
+        def fail(descriptor: int, step: int = fail_at) -> None:
+            nonlocal calls, failed
+            calls += 1
+            if calls == step and timing == "before":
+                failed = True
+                raise OSError("synthetic fsync interruption")
+            original(descriptor)
+            if calls == step and timing == "after":
+                failed = True
+                raise OSError("synthetic fsync interruption")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail)
+            try:
+                receipt = vault.put(artifact, idempotency_key="fixture")
+            except VaultError:
+                pass
+        assert failed
+        if receipt is not None:
+            # Only the final, nonessential stage cleanup sync is best effort.
+            assert calls == count
+            assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+        reopened = FilesystemImmutableVault(boundary, _destination())
+        reopened.put(artifact, idempotency_key="fixture")
+        assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize(
+    "unsafe", ["empty", "digest", "manifest", "envelope", "binding", "symlink", "hardlink"]
+)
+def test_vault_malformed_final_is_never_replaced(
+    tmp_path: Path,
+    unsafe: str,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    snapshot = _snapshot_path(boundary)
+    if unsafe == "empty":
+        for path in snapshot.iterdir():
+            path.unlink()
+    elif unsafe in {"symlink", "hardlink"}:
+        path = snapshot / "envelope.json"
+        path.unlink()
+        outside = tmp_path / "outside"
+        outside.write_bytes(artifact.envelope.canonical_bytes())
+        outside.chmod(0o600)
+        if unsafe == "symlink":
+            path.symlink_to(outside)
+        else:
+            os.link(outside, path)
+    else:
+        name = {
+            "digest": "artifact.sha256",
+            "manifest": "manifest.json",
+            "envelope": "envelope.json",
+            "binding": "binding.json",
+        }[unsafe]
+        (snapshot / name).write_bytes(b"malformed synthetic artifact")
+    before = snapshot.stat()
+    with pytest.raises(VaultError):
+        vault.put(artifact, idempotency_key="fixture")
+    with pytest.raises(VaultError):
+        vault.get("backup-beta04-1", **_VAULT_SCOPE)
+    assert snapshot.stat().st_ino == before.st_ino
+
+
+@_LINUX_VAULT
+def test_vault_abandoned_stage_and_missing_atomic_primitive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    active = boundary.backup_root / "staging" / "put-abandoned"
+    active.mkdir(mode=0o700)
+    sentinel = active / "owned-by-another-writer"
+    sentinel.write_bytes(b"synthetic active state")
+
+    def unavailable(*args: object) -> None:
+        raise OSError("synthetic unsupported renameat2")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stores, "_rename_noreplace", unavailable)
+        with pytest.raises(VaultError):
+            vault.put(_fixture_artifact(), idempotency_key="fixture")
+    assert sentinel.read_bytes() == b"synthetic active state"
+    assert not _snapshot_path(boundary).exists()
+    with pytest.raises(VaultError):
+        vault.get("backup-beta04-1", **_VAULT_SCOPE)
+    vault.put(_fixture_artifact(), idempotency_key="fixture")
+    assert sentinel.read_bytes() == b"synthetic active state"
+
+
+def _process_put(root: Path, artifact: BackupArtifact) -> str:
+    vault = FilesystemImmutableVault(BackupFilesystemBoundary.for_test(root), _destination())
+    try:
+        return (
+            "duplicate" if vault.put(artifact, idempotency_key="fixture").idempotent else "created"
+        )
+    except stores.DuplicateArtifactError:
+        return "conflict"
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("different", [False, True])
+def test_vault_concurrent_process_puts_never_replace_final(tmp_path: Path, different: bool) -> None:
+    root = tmp_path / "vault"
+    boundary = BackupFilesystemBoundary.for_test(root)
+    FilesystemImmutableVault(boundary, _destination())
+    first = _fixture_artifact()
+    second = (
+        BackupArtifact.build(first.manifest, replace(first.envelope, ciphertext=b"synthetic"))
+        if different
+        else first
+    )
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        results = pool.starmap(_process_put, [(root, first), (root, second)])
+    assert sorted(results) == (["conflict", "created"] if different else ["created", "duplicate"])
+    saved = FilesystemImmutableVault(boundary, _destination()).get(
+        "backup-beta04-1", **_VAULT_SCOPE
+    )
+    assert saved in (first, second)
+
+
+@_LINUX_VAULT
+def test_vault_reader_delete_race_is_serialized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    reader = FilesystemImmutableVault(boundary, _destination())
+    deleter = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    reader.put(artifact, idempotency_key="fixture")
+    entered, release, deleting = Event(), Event(), Event()
+    original = reader._read_snapshot
+
+    def held_read(fd: int, scope: tuple[str, str, str, str | None]) -> tuple[BackupArtifact, bytes]:
+        entered.set()
+        assert release.wait(5)
+        return original(fd, scope)
+
+    def delete() -> None:
+        deleting.set()
+        deleter.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8))
+
+    monkeypatch.setattr(reader, "_read_snapshot", held_read)
+    with ThreadPoolExecutor(2) as pool:
+        read = pool.submit(reader.get, "backup-beta04-1", **_VAULT_SCOPE)
+        assert entered.wait(5)
+        removal = pool.submit(delete)
+        try:
+            assert deleting.wait(5)
+            assert not removal.done()
+        finally:
+            release.set()
+        assert read.result(timeout=5) == artifact
+        removal.result(timeout=5)
+    with pytest.raises(VaultError):
+        deleter.get("backup-beta04-1", **_VAULT_SCOPE)
+
+
+@_LINUX_VAULT
+def test_atomic_primitive_cannot_replace_even_an_empty_final_directory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    final = tmp_path / "final"
+    source.mkdir(mode=0o700)
+    final.mkdir(mode=0o700)
+    (source / "fixture").write_bytes(b"synthetic sealed state")
+    identity = final.stat().st_ino
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            stores._rename_noreplace(parent, "source", parent, "final")
+    finally:
+        os.close(parent)
+    assert final.stat().st_ino == identity
+    assert not list(final.iterdir())
+    assert (source / "fixture").read_bytes() == b"synthetic sealed state"
+
+
+@_LINUX_VAULT
+def test_publication_sync_order_and_private_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    events: list[tuple[str, str]] = []
+    sync, rename = os.fsync, stores._rename_noreplace
+
+    def trace_sync(fd: int) -> None:
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        events.append(("sync", path))
+        sync(fd)
+
+    def trace_rename(source: int, name: str, destination: int, final: str) -> None:
+        events.append(("rename", name))
+        rename(source, name, destination, final)
+
+    monkeypatch.setattr(os, "fsync", trace_sync)
+    monkeypatch.setattr(stores, "_rename_noreplace", trace_rename)
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    reservation_commit = events.index(("rename", "reservation.json"))
+    snapshot_commit = events.index(("rename", "snapshot"))
+    assert reservation_commit < snapshot_commit
+    reservations = boundary.backup_root.joinpath(*stores._KEY_RESERVATION_PARTS)
+    assert ("sync", str(reservations)) in events[reservation_commit:snapshot_commit]
+    marker_commit = events.index(("rename", "marker.json"))
+    for name in vault._SNAPSHOT_FILES:
+        assert any(
+            kind == "sync" and path.endswith("/snapshot/" + name)
+            for kind, path in events[:snapshot_commit]
+        )
+    assert any(
+        kind == "sync" and path.endswith("/snapshot") for kind, path in events[:snapshot_commit]
+    )
+    assert ("sync", str(_snapshot_path(boundary).parent)) in events[snapshot_commit:marker_commit]
+    assert ("sync", str(_marker_path(boundary).parent)) in events[marker_commit:]
+    for path in _snapshot_path(boundary).iterdir():
+        info = path.stat()
+        assert stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_uid == os.geteuid() and info.st_nlink == 1
+    binding = (_snapshot_path(boundary) / "binding.json").read_bytes()
+    assert b"fixture" not in binding
+    assert stat.S_IMODE(_snapshot_path(boundary).stat().st_mode) == 0o700
+    with pytest.raises(RetentionLockedError):
+        vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW)
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("parent", ["staging", "snapshots"])
+def test_parent_swap_during_rename_cannot_redirect_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent: str,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    original = stores._rename_noreplace
+    swapped = False
+
+    def swap(source: int, name: str, destination: int, final: str) -> None:
+        nonlocal swapped
+        if name == "snapshot" and not swapped:
+            swapped = True
+            if parent == "staging":
+                directory = boundary.backup_root / "staging"
+            else:
+                directory = _snapshot_path(boundary).parent
+            directory.rename(directory.with_name("held-original"))
+            directory.symlink_to(outside, target_is_directory=True)
+        original(source, name, destination, final)
+
+    monkeypatch.setattr(stores, "_rename_noreplace", swap)
+    if parent == "snapshots":
+        with pytest.raises(VaultError):
+            vault.put(artifact, idempotency_key="fixture")
+    else:
+        # The staging pathname is never used again once its fd is held.
+        vault.put(artifact, idempotency_key="fixture")
+        assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+    assert swapped
+    assert not list(outside.iterdir())
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("field", ["tenant_id", "application_id", "target_reference"])
+def test_vault_cross_scope_delete_never_modifies_original(tmp_path: Path, field: str) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    foreign = {**_VAULT_SCOPE, field: "foreign-scope"}
+    with pytest.raises(VaultError):
+        vault.delete("backup-beta04-1", **foreign, now=NOW + timedelta(days=8))
+    assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@pytest.mark.parametrize(
+    "advertised,payload,accepted", [(8, b"a" * 8, True), (9, b"a" * 9, False), (1, b"a" * 9, False)]
+)
+def test_descriptor_reads_reject_oversize_and_growth_with_a_bounded_read(
+    monkeypatch: pytest.MonkeyPatch,
+    advertised: int,
+    payload: bytes,
+    accepted: bool,
+) -> None:
+    reads: list[int] = []
+
+    @contextmanager
+    def directory(*args: object, **kwargs: object) -> Iterator[int]:
+        yield 101
+
+    def read(size: int) -> bytes:
+        reads.append(size)
+        assert size == 9
+        return payload[:size]
+
+    @contextmanager
+    def stream(*args: object, **kwargs: object) -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(fileno=lambda: 102, read=read)
+
+    monkeypatch.setattr(stores, "_directory_descriptor", directory)
+    monkeypatch.setattr(os, "open", lambda *args, **kwargs: 102)
+    monkeypatch.setattr(os, "fdopen", stream)
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o600,
+            st_uid=0,
+            st_nlink=1,
+            st_size=advertised,
+        ),
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(os, "O_NOFOLLOW", 0, raising=False)
+    monkeypatch.setattr(os, "O_NONBLOCK", 0, raising=False)
+    path = stores._DescriptorPath(101, ("manifest.json",))
+    if accepted:
+        assert path.read_bytes(max_bytes=8) == payload
+    else:
+        with pytest.raises(VaultError, match="size limit"):
+            path.read_bytes(max_bytes=8)
+    assert reads == ([] if advertised > 8 else [9])
+
+
+def test_descriptor_missing_marker_raises_vault_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    @contextmanager
+    def directory(*args: object, **kwargs: object) -> Iterator[int]:
+        yield 101
+
+    def missing(*args: object, **kwargs: object) -> int:
+        raise FileNotFoundError("synthetic absent marker")
+
+    monkeypatch.setattr(stores, "_directory_descriptor", directory)
+    monkeypatch.setattr(os, "open", missing)
+    monkeypatch.setattr(os, "O_NOFOLLOW", 0, raising=False)
+    monkeypatch.setattr(os, "O_NONBLOCK", 0, raising=False)
+    with pytest.raises(VaultError, match="file is missing") as caught:
+        stores._DescriptorPath(101, ("backup-fixture.json",)).read_bytes()
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.parametrize("limit_name", ["_MAX_MANIFEST_BYTES", "_MAX_ENVELOPE_BYTES"])
+def test_vault_oversized_input_is_rejected_before_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit_name: str,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    monkeypatch.setattr(stores, limit_name, 16)
+    with pytest.raises(VaultError, match="size limit"):
+        vault.put(artifact, idempotency_key="fixture")
+    assert not list((boundary.backup_root / "staging").iterdir())
+    assert not list((boundary.backup_root / "snapshots").iterdir())
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize(
+    "name", ["manifest.json", "envelope.json", "artifact.sha256", "binding.json", "marker"]
+)
+def test_persisted_file_caps_fail_closed_without_replacement(tmp_path: Path, name: str) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    limits = {
+        "manifest.json": stores._MAX_MANIFEST_BYTES,
+        "envelope.json": stores._MAX_ENVELOPE_BYTES,
+        "artifact.sha256": 64,
+        "binding.json": stores._MAX_BINDING_BYTES,
+        "marker": stores._MAX_MANIFEST_BYTES,
+    }
+    path = _marker_path(boundary) if name == "marker" else _snapshot_path(boundary) / name
+    identity = path.stat().st_ino
+    with path.open("r+b") as stream:
+        stream.truncate(limits[name] + 1)  # sparse synthetic oversized artifact
+    with pytest.raises(VaultError, match="size limit"):
+        vault.get("backup-beta04-1", **_VAULT_SCOPE)
+    with pytest.raises(VaultError):
+        vault.put(artifact, idempotency_key="fixture")
+    assert path.stat().st_ino == identity
+
+
+def _other_scope_artifact(artifact: BackupArtifact, field: str) -> BackupArtifact:
+    if field == "backup_id":
+        manifest = replace(artifact.manifest, backup_id="backup-other-id")
+    else:
+        current = artifact.manifest.target
+        target = replace(
+            current,
+            tenant_id="other-scope" if field == "tenant_id" else current.tenant_id,
+            application_id="other-scope" if field == "application_id" else current.application_id,
+            target_reference="other-scope"
+            if field == "target_reference"
+            else current.target_reference,
+        )
+        manifest = replace(artifact.manifest, target=target)
+    return BackupArtifact.build(manifest, artifact.envelope)
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("field", ["backup_id", "target_reference", "tenant_id", "application_id"])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_key_reservation_rejects_cross_scope_reopen_and_survives_delete(
+    tmp_path: Path,
+    field: str,
+    deleted: bool,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    artifact = _fixture_artifact()
+    vault = FilesystemImmutableVault(boundary, _destination())
+    vault.put(artifact, idempotency_key="fixture")
+    if deleted:
+        vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8))
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    with pytest.raises(stores.DuplicateArtifactError):
+        reopened.put(_other_scope_artifact(artifact, field), idempotency_key="fixture")
+    if not deleted:
+        assert reopened.put(artifact, idempotency_key="fixture").idempotent
+        assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("field", ["backup_id", "target_reference"])
+def test_key_reservation_serializes_cross_scope_processes(tmp_path: Path, field: str) -> None:
+    root = tmp_path / "vault"
+    FilesystemImmutableVault(BackupFilesystemBoundary.for_test(root), _destination())
+    artifact = _fixture_artifact()
+    other = _other_scope_artifact(artifact, field)
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        results = pool.starmap(_process_put, [(root, artifact), (root, other)])
+    assert sorted(results) == ["conflict", "created"]
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("field", ["backup_id", "target_reference"])
+def test_existing_unindexed_snapshot_binding_cannot_be_bypassed_after_reopen(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    artifact = _fixture_artifact()
+    vault = FilesystemImmutableVault(boundary, _destination())
+    vault.put(artifact, idempotency_key="fixture")
+    # Model the previous candidate, which persisted the snapshot binding but
+    # had no global key reservations. Never silently start a fresh key index.
+    reservation = boundary.backup_root.joinpath(*stores._KEY_RESERVATION_PARTS)
+    for path in reservation.iterdir():
+        path.unlink()
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    with pytest.raises(stores.DuplicateArtifactError):
+        reopened.put(_other_scope_artifact(artifact, field), idempotency_key="fixture")
+    assert reopened.put(artifact, idempotency_key="fixture").idempotent
+
+
+@_LINUX_VAULT
+def test_orphan_reservation_is_exact_retry_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    artifact = _fixture_artifact()
+    vault = FilesystemImmutableVault(boundary, _destination())
+    original = stores._rename_noreplace
+
+    def stop(source: int, name: str, destination: int, final: str) -> None:
+        if name == "snapshot":
+            raise OSError("synthetic interruption after durable key reservation")
+        original(source, name, destination, final)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stores, "_rename_noreplace", stop)
+        with pytest.raises(VaultError):
+            vault.put(artifact, idempotency_key="fixture")
+    assert not _snapshot_path(boundary).exists()
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    changed = BackupArtifact.build(
+        artifact.manifest, replace(artifact.envelope, ciphertext=b"synthetic")
+    )
+    conflicts = [
+        _other_scope_artifact(artifact, field)
+        for field in ("backup_id", "target_reference", "tenant_id", "application_id")
+    ]
+    for conflict in (*conflicts, changed):
+        with pytest.raises(stores.DuplicateArtifactError):
+            reopened.put(conflict, idempotency_key="fixture")
+    assert not reopened.put(artifact, idempotency_key="fixture").idempotent
+    assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("unsafe", ["malformed", "oversize", "symlink", "hardlink"])
+def test_key_reservation_corruption_is_not_replaced(tmp_path: Path, unsafe: str) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    artifact = _fixture_artifact()
+    vault = FilesystemImmutableVault(boundary, _destination())
+    vault.put(artifact, idempotency_key="fixture")
+    vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8))
+    reservation = next(boundary.backup_root.joinpath(*stores._KEY_RESERVATION_PARTS).iterdir())
+    if unsafe in {"malformed", "oversize"}:
+        reservation.write_bytes(
+            b"x" * (stores._MAX_BINDING_BYTES + 1) if unsafe == "oversize" else b"{"
+        )
+    else:
+        outside = tmp_path / "outside"
+        outside.write_bytes(reservation.read_bytes())
+        outside.chmod(0o600)
+        reservation.unlink()
+        if unsafe == "symlink":
+            reservation.symlink_to(outside)
+        else:
+            os.link(outside, reservation)
+    identity = reservation.lstat().st_ino
+    with pytest.raises(VaultError):
+        FilesystemImmutableVault(boundary, _destination()).put(artifact, idempotency_key="fixture")
+    assert reservation.lstat().st_ino == identity
+    assert not _snapshot_path(boundary).exists()
+
+
+@_LINUX_VAULT
+def test_key_collision_scan_exhaustion_is_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    artifact = _fixture_artifact()
+    vault = FilesystemImmutableVault(boundary, _destination())
+    vault.put(artifact, idempotency_key="fixture")
+    monkeypatch.setattr(stores, "_MAX_KEY_SCAN_ENTRIES", 2)
+    with pytest.raises(VaultError, match="entry limit"):
+        vault.put(_other_scope_artifact(artifact, "backup_id"), idempotency_key="other-key")
+    assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact

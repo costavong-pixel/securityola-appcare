@@ -9,6 +9,7 @@ memory.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 import re
@@ -23,7 +24,11 @@ from threading import Lock
 from typing import Final
 
 from ..revision import CapturedApplicationRevision, EvidenceClass, is_secret_path_name
-from ..services.security import SECRET_IDENTIFIER_PATTERN_BYTES, SECRET_PROVIDER_TOKEN_PATTERN_BYTES
+from ..services.security import (
+    CREDENTIAL_IDENTIFIER_BYTES,
+    CREDENTIAL_TOKEN_PREFIXES_BYTES,
+    SECRET_IDENTIFIER_PATTERN_BYTES,
+)
 from .contracts import BackupBoundaryError, BackupTarget, validate_path_segment
 from .models import BackupComponent
 from .paths import validate_read_only_source
@@ -68,12 +73,6 @@ _CONFIG_SUFFIXES: Final = (
     ".yaml",
     ".yml",
 )
-_SECRET_CONTENT_PATTERNS: Final = (
-    re.compile(rb"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(rb"(?i)\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(SECRET_PROVIDER_TOKEN_PATTERN_BYTES),
-)
-_SECRET_SCAN_TAIL_BYTES: Final = 4096
 _DEFINE_SECRET_IDENTIFIER_PATTERN: Final = re.compile(
     rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd|authorization)"
 )
@@ -86,15 +85,129 @@ _VALUE_TERMINATORS: Final = frozenset(b"'\"\r\n,})")
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
 
 
+class _CredentialValueScanner:
+    """Constant-space automata for the shared helper's raw credential language.
+
+    Counts saturate at the acceptance threshold; no candidate is truncated or
+    discarded. ASCII byte classes conservatively also exclude ambiguous binary
+    and Unicode contexts. AKIA's trailing boundary is deliberately conservative.
+    Every shared-helper match must be excluded, even in comments or examples.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._prefix = b""
+        self._word_bits = 0
+        self._url: set[int] = set()
+        self._jwt_dots = 0
+        self._jwt_run = 0
+        self._tokens: set[tuple[int, int]] = set()
+        self._bearers: set[int] = set()
+        self._pem: set[int] = set()
+
+    def feed(self, chunk: bytes) -> bool:
+        identifiers = CREDENTIAL_IDENTIFIER_BYTES
+        for character in self._decoder.decode(chunk):
+            # Python's shared string regexes use Unicode whitespace and case
+            # folding. Decode incrementally (at most three pending UTF-8
+            # bytes). The four extra Unicode IGNORECASE letters are the same
+            # ones admitted by Python's shared [A-Z] string regexes.
+            folded = {"İ": "i", "ı": "i", "ſ": "s", "K": "k"}.get(character, character)
+            byte = ord(folded) if ord(folded) < 128 else 255
+            lower = bytes((byte,)).lower()
+            self._prefix = (self._prefix + lower)[-12:]
+            self._word_bits = (
+                (self._word_bits << 1) | int(character.isalnum() or character == "_")
+            ) & 0xFFF
+            whitespace = character.isspace()
+            # URL: username (one or more), ':', password (one or more), '@'.
+            url: set[int] = set()
+            for state in self._url:
+                if state <= 1:
+                    if state == 1 and byte == 58:
+                        url.add(2)
+                    if not whitespace and byte not in b"/:":
+                        url.add(1)
+                elif byte == 64:
+                    if state == 3:
+                        return True
+                elif not whitespace:
+                    url.add(3)
+            if self._prefix.endswith((b"http://", b"https://")):
+                url.add(0)
+            self._url = url
+
+            # JWT's shared regex is case-sensitive and admits ASCII only.
+            if ord(character) < 128 and ord(character) in identifiers:
+                self._jwt_run = min(8, self._jwt_run + 1)
+                if self._jwt_dots == 2 and self._jwt_run == 8:
+                    return True
+            elif byte == 46:
+                self._jwt_dots = min(2, self._jwt_dots + 1) if self._jwt_run == 8 else 0
+                self._jwt_run = 0
+            else:
+                self._jwt_dots = self._jwt_run = 0
+
+            tokens: set[tuple[int, int]] = set()
+            for threshold, count in self._tokens:
+                allowed = (
+                    byte in identifiers
+                    if threshold == 8
+                    else lower in b"abcdefghijklmnopqrstuvwxyz0123456789"
+                )
+                if allowed:
+                    if count + 1 == threshold:
+                        return True
+                    tokens.add((threshold, count + 1))
+            if self._prefix.endswith(CREDENTIAL_TOKEN_PREFIXES_BYTES):
+                tokens.add((8, 0))
+            if self._prefix.endswith((b"sk_live_", b"sk_test_", b"rk_live_", b"rk_test_")):
+                tokens.add((16, 0))
+            if self._prefix.endswith(b"akia") and not self._word_bits & (1 << 4):
+                # The trailing boundary is conservatively omitted: no EOF
+                # finalization call is needed to exclude an AKIA candidate.
+                tokens.add((16, 0))
+            self._tokens = tokens
+
+            bearers: set[int] = set()
+            for state in self._bearers:
+                if state == 0:
+                    if whitespace:
+                        bearers.add(1)
+                elif state == 1 and whitespace:
+                    bearers.add(1)
+                elif byte in identifiers or byte in b".~":
+                    if state + 1 == 21:
+                        return True
+                    bearers.add(state + 1)
+            if self._prefix.endswith(b"bearer") and not self._word_bits & (1 << 6):
+                bearers.add(0)
+            self._bearers = bearers
+
+            suffix = b"private key-----"
+            pem: set[int] = set()
+            for state in self._pem:
+                if state == 0 and (lower in b"abcdefghijklmnopqrstuvwxyz0123456789 "):
+                    pem.add(0)
+                if lower == suffix[state : state + 1]:
+                    if state + 1 == len(suffix):
+                        return True
+                    pem.add(state + 1)
+            if self._prefix.endswith(b"-----begin "):
+                pem.add(0)
+            self._pem = pem
+        return False
+
+
 class _SecretContentScanner:
     """Scan bounded chunks, including long PHP ``define`` expressions.
 
     Assignments and PHP define calls retain constant parser state, including
-    across arbitrarily long whitespace. Fixed-width markers use an overlap.
+    across arbitrarily long whitespace. Raw credentials use finite automata.
     """
 
     def __init__(self) -> None:
-        self._tail = b""
+        self._credentials = _CredentialValueScanner()
         self._identifier = bytearray()
         self._identifier_overflow = False
         self._waiting_for_open = False
@@ -110,6 +223,9 @@ class _SecretContentScanner:
         self._found = False
         self._assignment_state = 0
         self._assignment_arrow_possible = False
+        self._assignment_php_expression = False
+        self._assignment_in_php = False
+        self._php_closing = False
         self._assignment_quote: int | None = None
         self._assignment_search_quote: int | None = None
         self._assignment_search_escape = False
@@ -133,8 +249,7 @@ class _SecretContentScanner:
 
         if self._found:
             return True
-        window = self._tail + chunk
-        if any(pattern.search(window) for pattern in _SECRET_CONTENT_PATTERNS):
+        if self._credentials.feed(chunk):
             self._found = True
             return True
         self._found = (
@@ -142,7 +257,6 @@ class _SecretContentScanner:
             or self._scan_define_calls(chunk)
             or self._scan_quoted_keys(chunk)
         )
-        self._tail = window[-_SECRET_SCAN_TAIL_BYTES:]
         return self._found
 
     def _scan_assignments(self, chunk: bytes) -> bool:
@@ -182,6 +296,22 @@ class _SecretContentScanner:
                         self._assignment_search_quote = byte
                     index += 1
                     continue
+            if self._assignment_state == 4:
+                # Whitespace inside a quoted secret value is content, not a
+                # parser gap. A truly empty literal still needs a safe tail.
+                if byte != self._assignment_quote:
+                    return True
+                self._assignment_state = 5
+                self._assignment_quote = None
+                index += 1
+                continue
+            if self._assignment_state == 6:
+                if byte != ord(">"):
+                    return True
+                self._assignment_state = 0
+                self._assignment_in_php = False
+                index += 1
+                continue
             if self._assignment_comment:
                 if self._assignment_comment == 1:
                     if byte == ord("*"):
@@ -189,7 +319,7 @@ class _SecretContentScanner:
                     elif byte == ord("/"):
                         self._assignment_comment = 2
                     else:
-                        if self._assignment_state == 3:
+                        if self._assignment_state in (3, 5):
                             return True
                         self._assignment_state = 0
                         self._assignment_comment = 0
@@ -205,6 +335,12 @@ class _SecretContentScanner:
                 index += 1
                 continue
             if byte in _WHITESPACE_BYTES:
+                if (
+                    self._assignment_state == 5
+                    and not self._assignment_php_expression
+                    and byte in (ord("\r"), ord("\n"))
+                ):
+                    self._assignment_state = 0
                 if self._assignment_search_comment == 2 and byte in (ord("\r"), ord("\n")):
                     self._assignment_search_comment = 0
                 index += 1
@@ -223,27 +359,33 @@ class _SecretContentScanner:
                 self._assignment_comment = 2
                 index += 1
                 continue
-            if self._assignment_state == 3 and byte == ord("/"):
+            if self._assignment_state in (3, 5) and byte == ord("/"):
                 self._assignment_comment = 1
                 index += 1
                 continue
-            if self._assignment_state == 3 and byte == ord("#"):
+            if self._assignment_state in (3, 5) and byte == ord("#"):
                 self._assignment_comment = 2
                 index += 1
                 continue
-            if self._assignment_state == 1 and byte in (ord(":"), ord("=")):
+            if self._assignment_state == 5:
+                if byte == ord("?"):
+                    self._assignment_state = 6
+                elif byte in b";,)}]":
+                    self._assignment_state = 0
+                else:
+                    return True
+            elif self._assignment_state == 1 and byte in (ord(":"), ord("=")):
                 self._assignment_state = 3
                 self._assignment_arrow_possible = byte == ord("=")
             elif (
                 self._assignment_state == 3 and byte == ord(">") and self._assignment_arrow_possible
             ):
                 self._assignment_arrow_possible = False
+                self._assignment_php_expression = True
             elif self._assignment_state == 3 and byte in (ord("'"), ord('"')):
                 self._assignment_state = 4
                 self._assignment_quote = byte
                 self._assignment_arrow_possible = False
-            elif self._assignment_state == 4 and byte != self._assignment_quote:
-                return True
             elif self._assignment_state == 3 and byte not in _VALUE_TERMINATORS:
                 return True
             else:
@@ -257,12 +399,23 @@ class _SecretContentScanner:
     def _advance_php_tag(self, byte: int) -> None:
         """Begin a fresh PHP expression after an HTML text apostrophe."""
 
+        # Tag-shaped bytes in a pending value (including its comments) must
+        # never clear the expression before its safe terminator. State 6
+        # handles a real closing tag after an empty literal itself.
+        if self._assignment_state in (3, 4, 5, 6):
+            self._php_tag_match = 0
+            self._php_closing = False
+            return
         marker = b"<?"
+        if self._php_closing and byte == ord(">"):
+            self._assignment_in_php = False
+        self._php_closing = byte == ord("?")
         if byte == marker[self._php_tag_match]:
             self._php_tag_match += 1
             if self._php_tag_match == len(marker):
                 self._php_tag_match = 0
                 self._assignment_state = 0
+                self._assignment_in_php = True
                 self._assignment_search_quote = None
                 self._assignment_search_escape = False
                 self._assignment_search_comment = 0
@@ -291,7 +444,7 @@ class _SecretContentScanner:
                 if byte == ord("/"):
                     self._quoted_key_comment = 2
                     continue
-                if self._quoted_key_state == 3:
+                if self._quoted_key_state in (3, 5):
                     return True
                 self._quoted_key_state = 0
             elif self._quoted_key_comment == 2:
@@ -358,8 +511,19 @@ class _SecretContentScanner:
                     self._quoted_key_state = 0
                 else:
                     return True
-            else:
+            elif self._quoted_key_state == 4:
                 if byte == self._quoted_key_quote:
+                    self._quoted_key_state = 5
+                else:
+                    return True
+            else:
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord("/"):
+                    self._quoted_key_comment = 1
+                elif byte == ord("#"):
+                    self._quoted_key_comment = 2
+                elif byte in b";,)}]":
                     self._quoted_key_state = 0
                 else:
                     return True
@@ -410,12 +574,14 @@ class _SecretContentScanner:
 
     def _finish_assignment_token(self, *, quoted: bool) -> None:
         token = bytes(self._assignment_token).strip() if quoted else bytes(self._assignment_token)
+        php_expression = token.startswith(b"$") or self._assignment_in_php
         if token.startswith(b"$"):
             token = token[1:]
         if not self._assignment_token_overflow and _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(
             token
         ):
             self._assignment_state = 1
+            self._assignment_php_expression = php_expression
         self._assignment_token.clear()
         self._assignment_token_overflow = False
 
