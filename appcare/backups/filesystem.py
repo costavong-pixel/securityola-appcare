@@ -28,6 +28,7 @@ from ..services.security import (
     CREDENTIAL_IDENTIFIER_BYTES,
     CREDENTIAL_TOKEN_PREFIXES_BYTES,
     SECRET_IDENTIFIER_PATTERN_BYTES,
+    SECRET_KEY_PATTERN_BYTES,
 )
 from .contracts import BackupBoundaryError, BackupTarget, validate_path_segment
 from .models import BackupComponent
@@ -76,6 +77,7 @@ _CONFIG_SUFFIXES: Final = (
 _DEFINE_SECRET_IDENTIFIER_PATTERN: Final = re.compile(
     rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd|authorization)"
 )
+_SECRET_KEY_FRAGMENT_PATTERN: Final = re.compile(SECRET_KEY_PATTERN_BYTES, re.IGNORECASE)
 _DEFINE_SECRET_TAIL_BYTES: Final = 128
 _IDENTIFIER_BYTES: Final = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
@@ -208,6 +210,7 @@ class _SecretContentScanner:
 
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
+        self._source_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._identifier = bytearray()
         self._identifier_overflow = False
         self._waiting_for_open = False
@@ -233,12 +236,17 @@ class _SecretContentScanner:
         self._assignment_search_comment_star = False
         self._assignment_token = bytearray()
         self._assignment_token_overflow = False
+        self._assignment_token_secret = False
         self._assignment_comment = 0
         self._assignment_comment_star = False
         self._php_tag_match = 0
         self._quoted_key_state = 0
         self._quoted_key_quote = 0
         self._quoted_key_token = bytearray()
+        self._quoted_key_token_secret = False
+        self._quoted_key_index_depth = 0
+        self._quoted_key_index_quote: int | None = None
+        self._quoted_key_index_escape = False
         self._quoted_key_comment = 0
         self._quoted_key_comment_star = False
         self._quoted_key_line_context = False
@@ -252,10 +260,17 @@ class _SecretContentScanner:
         if self._credentials.feed(chunk):
             self._found = True
             return True
+        # Match the shared string helper's Unicode IGNORECASE equivalents.
+        # Incremental decoding keeps partial UTF-8 input bounded between chunks.
+        source = (
+            self._source_decoder.decode(chunk)
+            .translate(str.maketrans("\u0130\u0131\u017f\u212a", "iisk"))
+            .encode("utf-8")
+        )
         self._found = (
-            self._scan_assignments(chunk)
-            or self._scan_define_calls(chunk)
-            or self._scan_quoted_keys(chunk)
+            self._scan_assignments(source)
+            or self._scan_define_calls(source)
+            or self._scan_quoted_keys(source)
         )
         return self._found
 
@@ -272,6 +287,7 @@ class _SecretContentScanner:
                         self._assignment_search_escape = False
                         self._assignment_token.clear()
                         self._assignment_token_overflow = False
+                        self._assignment_token_secret = False
                         index += 1
                         continue
                     if self._assignment_search_escape:
@@ -399,10 +415,10 @@ class _SecretContentScanner:
     def _advance_php_tag(self, byte: int) -> None:
         """Begin a fresh PHP expression after an HTML text apostrophe."""
 
-        # Tag-shaped bytes in a pending value (including its comments) must
+        # Tag-shaped bytes in a pending key or value (including comments) must
         # never clear the expression before its safe terminator. State 6
         # handles a real closing tag after an empty literal itself.
-        if self._assignment_state in (3, 4, 5, 6):
+        if self._assignment_state in (1, 3, 4, 5, 6):
             self._php_tag_match = 0
             self._php_closing = False
             return
@@ -421,6 +437,7 @@ class _SecretContentScanner:
                 self._assignment_search_comment = 0
                 self._assignment_token.clear()
                 self._assignment_token_overflow = False
+                self._assignment_token_secret = False
         else:
             self._php_tag_match = 1 if byte == marker[0] else 0
 
@@ -446,7 +463,8 @@ class _SecretContentScanner:
                     continue
                 if self._quoted_key_state in (3, 5):
                     return True
-                self._quoted_key_state = 0
+                if self._quoted_key_state != 7:
+                    self._quoted_key_state = 0
             elif self._quoted_key_comment == 2:
                 if byte in (ord("\r"), ord("\n")):
                     self._quoted_key_comment = 0
@@ -467,25 +485,43 @@ class _SecretContentScanner:
                 if byte in (ord("'"), ord('"')):
                     self._quoted_key_quote = byte
                     self._quoted_key_token.clear()
+                    self._quoted_key_token_secret = False
                     self._quoted_key_state = 1
             elif self._quoted_key_state == 1:
-                if byte == self._quoted_key_quote:
-                    if _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(bytes(self._quoted_key_token)):
+                if byte in (ord("'"), ord('"')):
+                    if self._quoted_key_token_secret or _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(
+                        self._quoted_key_token
+                    ):
                         self._quoted_key_state = 2
-                    else:
+                    elif byte == self._quoted_key_quote:
                         self._quoted_key_state = 0
-                elif byte in _IDENTIFIER_BYTES and len(self._quoted_key_token) < 128:
-                    self._quoted_key_token.append(byte)
-                else:
-                    self._quoted_key_state = 0
-                    if byte in (ord("'"), ord('"')):
+                    else:
+                        # Quoted examples inside comments must not conceal a
+                        # second key quoting convention.
                         self._quoted_key_quote = byte
                         self._quoted_key_token.clear()
-                        self._quoted_key_state = 1
-            elif self._quoted_key_state == 2:
+                        self._quoted_key_token_secret = False
+                else:
+                    # Shared redaction searches anywhere in arbitrary JSON key
+                    # text. A rolling tail and sticky classification prevent
+                    # punctuation and long compound keys from hiding secrets.
+                    self._quoted_key_token.append(byte)
+                    del self._quoted_key_token[:-_DEFINE_SECRET_TAIL_BYTES]
+                    self._quoted_key_token_secret |= bool(
+                        _SECRET_KEY_FRAGMENT_PATTERN.search(self._quoted_key_token)
+                    )
+            elif self._quoted_key_state in (2, 6):
                 if byte in _WHITESPACE_BYTES:
                     continue
-                if byte in (ord(":"), ord("=")):
+                if byte == ord("]") and self._quoted_key_state == 2:
+                    # Retain a PHP array/global key through its index closer.
+                    self._quoted_key_state = 6
+                elif byte == ord("[") and self._quoted_key_state == 6:
+                    self._quoted_key_state = 7
+                    self._quoted_key_index_depth = 1
+                    self._quoted_key_index_quote = None
+                    self._quoted_key_index_escape = False
+                elif byte in (ord(":"), ord("=")):
                     self._quoted_key_state = 3
                 elif byte == ord("/"):
                     self._quoted_key_comment = 1
@@ -496,7 +532,32 @@ class _SecretContentScanner:
                     if byte in (ord("'"), ord('"')):
                         self._quoted_key_quote = byte
                         self._quoted_key_token.clear()
+                        self._quoted_key_token_secret = False
                         self._quoted_key_state = 1
+            elif self._quoted_key_state == 7:
+                # Secret parents retain classification through subsequent PHP
+                # indexes, including dynamic and nested index expressions.
+                if self._quoted_key_index_quote is not None:
+                    if self._quoted_key_index_escape:
+                        self._quoted_key_index_escape = False
+                    elif byte == ord("\\"):
+                        self._quoted_key_index_escape = True
+                    elif byte == self._quoted_key_index_quote:
+                        self._quoted_key_index_quote = None
+                elif byte in (ord("'"), ord('"')):
+                    self._quoted_key_index_quote = byte
+                elif byte == ord("/"):
+                    self._quoted_key_comment = 1
+                elif byte == ord("#"):
+                    self._quoted_key_comment = 2
+                elif byte == ord("["):
+                    if self._quoted_key_index_depth == 128:
+                        return True
+                    self._quoted_key_index_depth += 1
+                elif byte == ord("]"):
+                    self._quoted_key_index_depth -= 1
+                    if self._quoted_key_index_depth == 0:
+                        self._quoted_key_state = 6
             elif self._quoted_key_state == 3:
                 if byte in _WHITESPACE_BYTES or byte == ord(">"):
                     continue
@@ -531,8 +592,9 @@ class _SecretContentScanner:
 
     def _assignment_token_may_be_key(self) -> bool:
         token = bytes(self._assignment_token).strip()
-        return not self._assignment_token_overflow and bool(
-            _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(token)
+        return not self._assignment_token_overflow and (
+            self._assignment_token_secret
+            or bool(_DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(token))
         )
 
     def _advance_assignment_search_comment(self, byte: int) -> None:
@@ -567,23 +629,25 @@ class _SecretContentScanner:
     def _append_assignment_token(self, byte: int, *, quoted: bool) -> None:
         if quoted and byte in _WHITESPACE_BYTES and not self._assignment_token:
             return
-        if len(self._assignment_token) < _DEFINE_SECRET_TAIL_BYTES:
-            self._assignment_token.append(byte)
-        elif not quoted or byte not in _WHITESPACE_BYTES:
-            self._assignment_token_overflow = True
+        self._assignment_token.append(byte)
+        del self._assignment_token[:-_DEFINE_SECRET_TAIL_BYTES]
+        self._assignment_token_secret |= bool(
+            _SECRET_KEY_FRAGMENT_PATTERN.search(self._assignment_token)
+        )
 
     def _finish_assignment_token(self, *, quoted: bool) -> None:
         token = bytes(self._assignment_token).strip() if quoted else bytes(self._assignment_token)
         php_expression = token.startswith(b"$") or self._assignment_in_php
         if token.startswith(b"$"):
             token = token[1:]
-        if not self._assignment_token_overflow and _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(
-            token
+        if not self._assignment_token_overflow and (
+            self._assignment_token_secret or _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(token)
         ):
             self._assignment_state = 1
             self._assignment_php_expression = php_expression
         self._assignment_token.clear()
         self._assignment_token_overflow = False
+        self._assignment_token_secret = False
 
     def _scan_define_calls(self, chunk: bytes) -> bool:
         segment_start = 0

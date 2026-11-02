@@ -726,6 +726,36 @@ class FilesystemImmutableVault:
         or over-budget state denies the put; stages never claim keys here.
         """
         remaining = _MAX_KEY_SCAN_ENTRIES
+        requested_scope, _, _ = self._decode_binding(binding)
+
+        # The root flock serializes this scan with reservation publication.
+        # A durable key claim ALSO owns its scope, even before a snapshot exists
+        # or after deletion. This closes the crash gap without a second index
+        # whose publication could itself be interrupted between the two claims.
+        with _directory_descriptor(root, _KEY_RESERVATION_PARTS, create=True) as reservations:
+            with os.scandir(reservations) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise VaultError("vault key collision scan exceeds entry limit")
+                    if (
+                        len(entry.name) != 69
+                        or not entry.name.endswith(".json")
+                        or any(byte not in "0123456789abcdef" for byte in entry.name[:-5])
+                    ):
+                        raise VaultError("unsafe vault key reservation entry")
+                    saved = _DescriptorPath(reservations, (entry.name,)).read_bytes(
+                        max_bytes=_MAX_BINDING_BYTES
+                    )
+                    saved_scope, _, saved_key = self._decode_binding(saved)
+                    if entry.name != saved_key + ".json":
+                        raise VaultError("persisted key reservation name mismatch")
+                    if (
+                        saved_key == key_digest or saved_scope == requested_scope
+                    ) and saved != binding:
+                        raise DuplicateArtifactError(
+                            "idempotency key or scope already belongs to another artifact"
+                        )
 
         def visit(directory: int, parts: tuple[str, ...]) -> None:
             nonlocal remaining
@@ -755,7 +785,9 @@ class FilesystemImmutableVault:
                             *child_parts,
                         ):
                             raise VaultError("persisted backup binding scope mismatch")
-                        if saved_key == key_digest and saved != binding:
+                        if (
+                            saved_key == key_digest or scope == requested_scope
+                        ) and saved != binding:
                             raise DuplicateArtifactError(
                                 "idempotency key already belongs to another artifact or scope"
                             )
@@ -875,7 +907,7 @@ class FilesystemImmutableVault:
                         os.rmdir("snapshot", dir_fd=stage)
                     except (OSError, VaultError):
                         pass
-                    for child in ("marker.json", "reservation.json"):
+                    for child in ("marker.json", "reservation.json", "deletion.json"):
                         try:
                             os.unlink(child, dir_fd=stage)
                         except FileNotFoundError:
@@ -902,6 +934,8 @@ class FilesystemImmutableVault:
         key_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
         binding = self._binding(artifact, key_digest)
         with self._locked() as root, self._locations(root, scope, create=True) as locations:
+            if _DescriptorPath(locations[1], (locations[2] + ".deleted",)).exists():
+                raise VaultError("backup scope has been deleted")
             self._check_key_collisions(root, key_digest, binding)
             if key_digest in self._idempotency and self._idempotency[key_digest] != scope:
                 raise DuplicateArtifactError("idempotency key already belongs to another backup")
@@ -1002,11 +1036,52 @@ class FilesystemImmutableVault:
         marker_name: str,
         scope: tuple[str, str, str, str | None],
     ) -> BackupArtifact:
+        if _DescriptorPath(manifests, (marker_name + ".deleted",)).exists():
+            raise VaultError("backup scope has been deleted")
         with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
             artifact, _ = self._read_snapshot(snapshot, scope)
             if _DescriptorPath(manifests, (marker_name,)).read_bytes() != artifact.manifest_bytes:
                 raise VaultError("backup commit marker mismatch")
             return artifact
+
+    def _read_deletion(
+        self,
+        path: _DescriptorPath,
+        scope: tuple[str, str, str, str | None],
+    ) -> tuple[datetime, tuple[int, int], str]:
+        """Read only bounded, private, scope-bound cleanup authorization."""
+        payload = path.read_bytes(max_bytes=_MAX_BINDING_BYTES)
+        try:
+            data = json.loads(payload)
+            if (
+                not isinstance(data, dict)
+                or set(data)
+                != {"version", "binding", "retention_until", "snapshot_identity", "manifest_sha256"}
+                or type(data["version"]) is not int
+                or data["version"] != 1
+                or not isinstance(data["binding"], str)
+                or not isinstance(data["retention_until"], str)
+                or not isinstance(data["snapshot_identity"], list)
+                or len(data["snapshot_identity"]) != 2
+                or any(type(value) is not int or value < 0 for value in data["snapshot_identity"])
+                or not isinstance(data["manifest_sha256"], str)
+                or len(data["manifest_sha256"]) != 64
+                or any(byte not in "0123456789abcdef" for byte in data["manifest_sha256"])
+            ):
+                raise ValueError("invalid deletion fields")
+            saved_scope, _, _ = self._decode_binding(data["binding"].encode("ascii"))
+            deadline = datetime.fromisoformat(data["retention_until"])
+            if (
+                saved_scope != scope
+                or _now(deadline).isoformat() != data["retention_until"]
+                or payload
+                != json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+            ):
+                raise ValueError("noncanonical or wrong-scope deletion")
+            device, inode = data["snapshot_identity"]
+            return deadline, (device, inode), data["manifest_sha256"]
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise VaultError("persisted backup deletion is malformed") from exc
 
     def get(
         self,
@@ -1034,13 +1109,70 @@ class FilesystemImmutableVault:
         self._require_target_reference(scope[3])
         with self._locked() as root, self._locations(root, scope) as locations:
             snapshots, manifests, marker_name = locations
-            artifact = self._read_committed(*locations, scope)
-            if _now(now) < _now(artifact.manifest.destination.retention_until):
+            deletion_name = marker_name + ".deleted"
+            deletion = _DescriptorPath(manifests, (deletion_name,))
+            if not deletion.exists():
+                artifact = self._read_committed(*locations, scope)
+                if _now(now) < _now(artifact.manifest.destination.retention_until):
+                    raise RetentionLockedError("backup retention is still locked")
+                with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
+                    info = os.fstat(snapshot)
+                    binding = _DescriptorPath(snapshot, ("binding.json",)).read_bytes(
+                        max_bytes=_MAX_BINDING_BYTES
+                    )
+                payload = json.dumps(
+                    {
+                        "version": 1,
+                        "binding": binding.decode("ascii"),
+                        "retention_until": _now(
+                            artifact.manifest.destination.retention_until
+                        ).isoformat(),
+                        "snapshot_identity": [info.st_dev, info.st_ino],
+                        "manifest_sha256": hashlib.sha256(artifact.manifest_bytes).hexdigest(),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("ascii")
+                # The durable tombstone precedes ALL destructive operations.
+                # Retain it permanently to deny resurrection and make repeated
+                # cleanup safe even after the final directory was removed.
+                with self._stage(root) as stage:
+                    _write_private(_DescriptorPath(stage, ("deletion.json",)), payload)
+                    os.fsync(stage)
+                    _rename_noreplace(stage, "deletion.json", manifests, deletion_name)
+                    self._sync_private_file(manifests, deletion_name)
+                    os.fsync(manifests)
+                    os.fsync(stage)
+            deadline, identity, manifest_digest = self._read_deletion(deletion, scope)
+            if _now(now) < deadline:
                 raise RetentionLockedError("backup retention is still locked")
+            # Re-sync on retry: a previous interruption may have occurred just
+            # after publication but before its directory fsync completed.
+            self._sync_private_file(manifests, deletion_name)
+            os.fsync(manifests)
+            snapshot_path = _DescriptorPath(snapshots, (scope[2],))
+            marker_path = _DescriptorPath(manifests, (marker_name,))
+            if not snapshot_path.exists():
+                if marker_path.exists():
+                    raise VaultError("deleted snapshot is missing but its marker remains")
+                os.fsync(snapshots)
+                return
             with _directory_descriptor(snapshots, (scope[2],)) as snapshot:
-                os.unlink(marker_name, dir_fd=manifests)
+                info = os.fstat(snapshot)
+                if (info.st_dev, info.st_ino) != identity:
+                    raise VaultError("backup deletion snapshot identity changed")
+                remaining = set(os.listdir(snapshot))
+                if not remaining <= self._SNAPSHOT_FILES:
+                    raise VaultError("unexpected backup deletion entry")
+                # Validate everything that remains before deleting anything.
+                for name in remaining:
+                    self._sync_private_file(snapshot, name)
+                if marker_path.exists():
+                    if hashlib.sha256(marker_path.read_bytes()).hexdigest() != manifest_digest:
+                        raise VaultError("backup deletion commit marker mismatch")
+                    os.unlink(marker_name, dir_fd=manifests)
                 os.fsync(manifests)
-                for name in self._SNAPSHOT_FILES:
+                for name in sorted(remaining):
                     os.unlink(name, dir_fd=snapshot)
                 os.fsync(snapshot)
             os.rmdir(scope[2], dir_fd=snapshots)
