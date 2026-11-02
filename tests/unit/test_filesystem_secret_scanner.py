@@ -63,6 +63,87 @@ _PHP_ASSIGNMENT_REPROS = (
     b"<?php $cfg['service.password'] = 'fixture-value';",
     b"<?php $cfg['password'][/* <? */ 'nested' /* ] */] = 'fixture-value';",
 )
+_PHP_COMPUTED_LVALUES = (
+    b"$cfg['pass'.'word']",
+    b"$cfg[strtolower('PASSWORD')]",
+    b"$obj->{'pass'.'word'}",
+    b"${'pass'.'word'}",
+    b"$config[base64_decode('cGFzc3dvcmQ=')]",
+    b"$cfg[$key]",
+    b"$obj->{$key}",
+    b"$obj->$key",
+    b"${$key}",
+    b"$$key",
+    b'$cfg["$key"]',
+    b"$cfg['public'][$key]->value",
+    b"$obj->{strtolower('PASSWORD')}['nested']",
+    b"$cfg[/* ] */ strtolower( /* } */ 'PASSWORD')]",
+    b"$obj->getConfig()['pass'.'word']",
+    b"getConfig()->{'pass'.'word'}",
+    b"$factory()['pass'.'word']",
+)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
+@pytest.mark.parametrize("operator", [b"=", b".=", b"??=", b"/="])
+def test_computed_key_assignments_fail_closed_at_every_split(
+    lvalue: bytes, operator: bytes
+) -> None:
+    content = b"<?php " + lvalue + b" /* public */ " + operator + b" 'fixture-value';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
+@pytest.mark.parametrize("tail", [b";", b" == 'public';", b" !== 'public';", b" ?? 'public';"])
+def test_read_only_computed_keys_remain_safe(lvalue: bytes, tail: bytes) -> None:
+    content = b"<?php echo " + lvalue + tail + b" $title = 'public';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
+@pytest.mark.parametrize("tail", [b" /* public */;", b" ?>public content"])
+def test_computed_key_empty_value_remains_safe(lvalue: bytes, tail: bytes) -> None:
+    assert not _scan_in_chunks(b"<?php " + lvalue + b" = ''" + tail, 1)
+
+
+@pytest.mark.parametrize(
+    "operator", [b"+=", b"-=", b"*=", b"%=", b"**=", b"&=", b"|=", b"^=", b"<<=", b">>="]
+)
+def test_remaining_computed_key_compound_operators(operator: bytes) -> None:
+    assert _scan_in_chunks(b"<?php $cfg[$key] " + operator + b" 23;", 1)
+
+
+def test_array_literal_does_not_hide_nested_computed_assignment() -> None:
+    assert _scan_in_chunks(b"<?php $items = [$cfg[$key] = 'fixture-value'];", 1)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 257, 65536])
+def test_computed_key_long_expression_and_assignment_gaps_are_bounded(chunk_size: int) -> None:
+    content = (
+        b"<?php $cfg[strtolower('PASS"
+        + b" " * 70000
+        + b"WORD')]"
+        + b" /* "
+        + b" public ] <? " * 5000
+        + b" */ "
+        + b" " * 70000
+        + b"= 'fixture-value';"
+    )
+    assert _scan_in_chunks(content, chunk_size)
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"<?php $cfg[strtolower('")
+    for _ in range(1000):
+        assert not scanner.feed(b"public expression")
+        assert len(scanner._computed_keys._stack) <= 128
+        assert len(scanner._computed_keys._operator) <= 2
+    assert scanner.feed(b"')] = 'fixture-value';")
 
 
 @pytest.mark.parametrize("name", _SHARED_SECRET_NAMES)
@@ -230,6 +311,10 @@ def test_php_empty_compound_value_controls(lvalue: bytes, operator: bytes, empty
 def test_php_nonsecret_compound_assignment_controls(lvalue: bytes, operator: bytes) -> None:
     public = lvalue.replace(b"password", b"public_name").replace(b"DB_PASSWORD", b"PUBLIC_NAME")
     content = _compound_payload(public, operator)
+    if b"$indexes" in public:
+        # Renaming an ancestor cannot establish the runtime final key's name.
+        assert _scan_in_chunks(content, 1)
+        return
     for split in range(len(content) + 1):
         scanner = _SecretContentScanner()
         assert not scanner.feed(content[:split])
@@ -335,6 +420,9 @@ def test_php_object_empty_value_controls(lvalue: bytes, operator: bytes) -> None
 def test_php_nonsecret_object_property_controls(lvalue: bytes, operator: bytes) -> None:
     public = lvalue.replace(b"password", b"public_name")
     content = _compound_payload(public, operator)
+    if any(dynamic in public for dynamic in (b"$names", b"$indexes", b"->$", b"{$")):
+        assert _scan_in_chunks(content, 1)
+        return
     for split in range(len(content) + 1):
         scanner = _SecretContentScanner()
         assert not scanner.feed(content[:split])
@@ -955,6 +1043,7 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
     "payload",
     [
         *_PHP_ASSIGNMENT_REPROS,
+        *(b"<?php " + lvalue + b" = 'fixture-value';" for lvalue in _PHP_COMPUTED_LVALUES),
         *(
             _compound_payload(lvalue, operator)
             for lvalue in (*_PHP_OBJECT_SECRET_LVALUES, *_PHP_ESCAPED_SECRET_LVALUES)
@@ -1078,6 +1167,49 @@ def test_bounded_content_methods_preserve_legitimate_control(
         source.root = Path("/fixture")
         source._root_identity = (1, 1)
         assert source.capture(target).entries[0].sha256 == hashlib.sha256(payload).hexdigest()
+    assert memory.closed
+
+
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"<?php $cfg['public_name'] = 'public-label';",
+        b"<?php $obj->{'public_name'} = 'public-label';",
+        b"<?php ${'public_name'} = 'public-label';",
+        b"<?php $cfg[123] = 'public-label';",
+        b"<?php echo $cfg[strtolower('PASSWORD')]; $title = 'public-label';",
+        b"<?php echo $obj->{$key}; $title = 'public-label';",
+    ],
+)
+def test_computed_key_route_public_and_read_only_controls(
+    monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
+) -> None:
+    source, target, entry, memory = _memory_source(monkeypatch, payload)
+    memory.short_read = 1
+    if operation == "read":
+        assert source.read_file(target, entry) == payload
+    elif operation == "stream":
+        assert b"".join(source.iter_file_chunks(target, entry)) == payload
+    elif operation == "snapshot":
+        assert source.snapshot(target)[0].payload == payload
+    else:
+        source.root = Path("/fixture")
+        source._root_identity = (1, 1)
+        assert source.capture(target).entries[0].sha256 == hashlib.sha256(payload).hexdigest()
+    assert memory.closed
+
+
+def test_late_computed_key_assignment_rejected_before_first_stream_byte(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b" " * 65536 + b"<?php $cfg['pass'.'word'] = 'fixture-value';"
+    source, target, entry, memory = _memory_source(monkeypatch, payload)
+    emitted: list[bytes] = []
+    with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+        for chunk in source.iter_file_chunks(target, entry):
+            emitted.append(chunk)
+    assert emitted == []
     assert memory.closed
 
 
