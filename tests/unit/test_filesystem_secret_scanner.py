@@ -278,6 +278,123 @@ def test_compound_assignment_long_gaps_keep_bounded_state(lvalue: bytes) -> None
     assert scanner.feed(b"'fixture-value';")
 
 
+_PHP_OBJECT_SECRET_LVALUES = (
+    b'$cfg["password"]->value',
+    b'$cfg->{"password"}',
+    b"$cfg->password->value",
+    b"$password->value",
+    b"$password->\xc3\xa9",
+    b'$cfg["password"]->value["leaf"]->next',
+    b'$password->{"public"}->value',
+    b'$cfg["password"]->{$names["public"]}->value',
+    b"$password->$public_name->value",
+    b'$cfg->{"password"}[$indexes["public"]]->value',
+    b'$password->{$names["public"]}["leaf"]',
+    b"$cfg->{$password}",
+    b"${'password'}",
+    b'${"password"}->value',
+    b"${$password}",
+)
+_PHP_ESCAPED_SECRET_LVALUES = (
+    rb'$cfg["\x74oken"]',
+    rb'$cfg["\164oken"]',
+    rb'$cfg["\u{74}oken"]',
+    rb'$cfg->{"\x70assword"}',
+    rb'${"\x70assword"}',
+    rb'$cfg["\x74\x6f\x6b\x65\x6e"]->value',
+    rb'$cfg["to\u{212A}en"]',
+    rb'$cfg["credent\xc4\xb0al"]',
+)
+
+
+@pytest.mark.parametrize("lvalue", (*_PHP_OBJECT_SECRET_LVALUES, *_PHP_ESCAPED_SECRET_LVALUES))
+@pytest.mark.parametrize("operator", (b"=", *_PHP_COMPOUND_OPERATORS))
+def test_php_object_braced_and_escaped_secret_keys_at_every_split(
+    lvalue: bytes, operator: bytes
+) -> None:
+    content = _compound_payload(lvalue, operator)
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_OBJECT_SECRET_LVALUES)
+@pytest.mark.parametrize("operator", [b"=", b".=", b"??="])
+def test_php_object_empty_value_controls(lvalue: bytes, operator: bytes) -> None:
+    content = b"<?php " + lvalue + b" " + operator + b" ''; echo 'public';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_OBJECT_SECRET_LVALUES)
+@pytest.mark.parametrize("operator", [b"=", b".=", b"??=", b"/="])
+def test_php_nonsecret_object_property_controls(lvalue: bytes, operator: bytes) -> None:
+    public = lvalue.replace(b"password", b"public_name")
+    content = _compound_payload(public, operator)
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "lvalue",
+    [
+        rb'$cfg["\x70ublic"]',
+        rb'$cfg["\160ublic"]',
+        rb'$cfg["\u{70}ublic"]',
+        rb'$cfg["t\x78oken"]',
+        rb'$cfg["\x074oken"]',
+        rb"$cfg['\x74oken']",
+        rb'$cfg->{"\x70ublic"}',
+        rb'${"\x70ublic"}',
+    ],
+)
+def test_php_escaped_public_key_controls(lvalue: bytes) -> None:
+    content = b"<?php " + lvalue + b" .= 'public-label';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "lvalue",
+    [b"$password?->value", b'$cfg["password"]?->{"public"}->value', b'$cfg?->{"password"}?->value'],
+)
+@pytest.mark.parametrize("later_secret", [False, True])
+def test_php_nullsafe_reads_preserve_later_assignment_detection(
+    lvalue: bytes, later_secret: bool
+) -> None:
+    later = b"$token" if later_secret else b"$public_name"
+    content = b"<?php " + lvalue + b"; " + later + b" = 'fixture-value';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert (scanner.feed(content[:split]) or scanner.feed(content[split:])) is later_secret
+    assert _scan_in_chunks(content, 1) is later_secret
+
+
+@pytest.mark.parametrize("lvalue", [b"$password", b'$cfg["password"]'])
+def test_long_object_property_and_dynamic_chain_has_bounded_state(lvalue: bytes) -> None:
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"<?php " + lvalue + b"->")
+    for _ in range(1000):
+        assert not scanner.feed(b"public_name")
+        assert len(scanner._assignment_token) <= 128
+        assert len(scanner._quoted_key_token) <= 128
+    assert not scanner.feed(b"->{'")
+    for _ in range(1000):
+        assert not scanner.feed(b"public-index")
+        assert len(scanner._quoted_key_escape) <= 9
+    assert scanner.feed(b"'}['leaf'] .= 'fixture-value';")
+
+
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
     scanner = _SecretContentScanner()
     return any(
@@ -838,6 +955,11 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
     "payload",
     [
         *_PHP_ASSIGNMENT_REPROS,
+        *(
+            _compound_payload(lvalue, operator)
+            for lvalue in (*_PHP_OBJECT_SECRET_LVALUES, *_PHP_ESCAPED_SECRET_LVALUES)
+            for operator in (b"=", b".=")
+        ),
         *(
             _compound_payload(lvalue, operator)
             for lvalue in _PHP_SECRET_LVALUES
