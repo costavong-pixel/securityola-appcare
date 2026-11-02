@@ -168,6 +168,116 @@ def test_quoted_key_classification_matches_shared_helper(name: str) -> None:
     assert _scan_in_chunks(content, 1)
 
 
+# PHP manual, Assignment Operators: arithmetic, bitwise, string and coalesce.
+_PHP_COMPOUND_OPERATORS = (
+    b".=",
+    b"??=",
+    b"+=",
+    b"-=",
+    b"*=",
+    b"/=",
+    b"%=",
+    b"**=",
+    b"&=",
+    b"|=",
+    b"^=",
+    b"<<=",
+    b">>=",
+)
+_PHP_SECRET_LVALUES = (
+    b"$password",
+    b"$cfg['password']",
+    b"$GLOBALS['DB_PASSWORD']",
+    b"$cfg['password']['nested']",
+    b"$cfg['password'][$indexes['public']]",
+    b"$password['nested']",
+    b"$password[$indexes['public']]",
+)
+
+
+def _compound_payload(lvalue: bytes, operator: bytes, gap: bytes = b" ") -> bytes:
+    value = b"'fixture-value'" if operator in (b".=", b"??=", b"&=", b"|=", b"^=") else b"23"
+    return b"<?php " + lvalue + gap + operator + b" /* <? */ " + value + b";"
+
+
+@pytest.mark.parametrize("operator", _PHP_COMPOUND_OPERATORS)
+@pytest.mark.parametrize("lvalue", _PHP_SECRET_LVALUES)
+@pytest.mark.parametrize("gap", [b"", b" ", b" /* <? */ "])
+def test_php_compound_secret_assignments_at_every_split(
+    lvalue: bytes, operator: bytes, gap: bytes
+) -> None:
+    content = _compound_payload(lvalue, operator, gap)
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("operator", [b".=", b"??=", b"&=", b"|=", b"^="])
+@pytest.mark.parametrize("lvalue", _PHP_SECRET_LVALUES)
+@pytest.mark.parametrize("empty", [b"''", b'""'])
+def test_php_empty_compound_value_controls(lvalue: bytes, operator: bytes, empty: bytes) -> None:
+    content = b"<?php " + lvalue + b" " + operator + b" /* <? */ " + empty + b"; echo 'public';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("operator", _PHP_COMPOUND_OPERATORS)
+@pytest.mark.parametrize("lvalue", _PHP_SECRET_LVALUES)
+def test_php_nonsecret_compound_assignment_controls(lvalue: bytes, operator: bytes) -> None:
+    public = lvalue.replace(b"password", b"public_name").replace(b"DB_PASSWORD", b"PUBLIC_NAME")
+    content = _compound_payload(public, operator)
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "prefix", [b".", b"??", b"+", b"-", b"*", b"/", b"%", b"**", b"&", b"|", b"^", b"<<", b">>"]
+)
+@pytest.mark.parametrize("lvalue", _PHP_SECRET_LVALUES)
+def test_php_nonassignment_operator_controls(lvalue: bytes, prefix: bytes) -> None:
+    content = b"<?php " + lvalue + b" " + prefix + b" 'public-label';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_SECRET_LVALUES)
+@pytest.mark.parametrize("operator", [b".=", b"??="])
+def test_empty_compound_value_cannot_hide_nonempty_expression(
+    lvalue: bytes, operator: bytes
+) -> None:
+    content = b"<?php " + lvalue + b" " + operator + b" '' /* <? */ . 'fixture-value';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", [b"$password", b"$cfg['password']"])
+def test_compound_assignment_long_gaps_keep_bounded_state(lvalue: bytes) -> None:
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"<?php " + lvalue + b" /*")
+    for _ in range(1000):
+        assert not scanner.feed(b" public <? ")
+    assert not scanner.feed(b"*/ ??=")
+    for _ in range(1000):
+        assert not scanner.feed(b" \t\n")
+        assert len(scanner._assignment_operator) <= 2
+        assert len(scanner._quoted_key_operator) <= 2
+        assert len(scanner._assignment_token) <= 128
+        assert len(scanner._quoted_key_token) <= 128
+    assert scanner.feed(b"'fixture-value';")
+
+
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
     scanner = _SecretContentScanner()
     return any(
@@ -728,6 +838,11 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
     "payload",
     [
         *_PHP_ASSIGNMENT_REPROS,
+        *(
+            _compound_payload(lvalue, operator)
+            for lvalue in _PHP_SECRET_LVALUES
+            for operator in (b".=", b"??=", b"/=")
+        ),
         *(name + b" = 'fixture-value';" for name in _SHARED_SECRET_NAMES),
         b"Bearer ----bearer" + b"a" * 10,
         b"Bearer ....Bearer" + b"a" * 10,
