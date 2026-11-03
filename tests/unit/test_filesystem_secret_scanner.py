@@ -82,6 +82,116 @@ _PHP_COMPUTED_LVALUES = (
     b"getConfig()->{'pass'.'word'}",
     b"$factory()['pass'.'word']",
 )
+_PHP_COMPUTED_TAG_REPROS = (
+    b"http:// <?php $cfg['pass'.'word'] = 'fixture-value'; ?>",
+    b"$100 // <?php $cfg[$key] = 'fixture-value'; ?>",
+    b"public /* <?php $cfg[$key] = 'fixture-value'; ?>",
+    b"public # <?php $obj->{$key} = 'fixture-value'; ?>",
+    b"<?php // public ?><?php $cfg[$key] = 'fixture-value'; ?>",
+    b"<?php # public ?><?= $cfg[$key] = 'fixture-value'; ?>",
+    b"<?php /* ?> <? */ $cfg[$key] = 'fixture-value'; ?>",
+    b"<?php #[A] function f() { $cfg[$key] = 'fixture-value'; }",
+    b"<?php $label = `/*`; $cfg[$key] = 'fixture-value';",
+)
+_PHP_COMPUTED_HEREDOC_REPROS = (
+    b"<?php $body = <<<TXT\n?>\nTXT; $cfg[$key] = 'fixture-value';",
+    b"<?php $body = <<<TXT\n/*\nTXT; $cfg[$key] = 'fixture-value';",
+)
+_PHP_COMPUTED_FOREACH_REPROS = (
+    b"<?php foreach ($items as $cfg[$key]) { }",
+    b"<?php foreach ($items as $cfg[$key] => $value) { }",
+    b"<?php foreach ($items as [$public, $cfg[$key]]) { }",
+    b"<?php foreach ($items as list($public, $cfg[$key])) { }",
+)
+_PHP_COMPUTED_OPAQUE_CALL_REPROS = (
+    b"<?php eval(\"$cfg[$key] = 'fixture-value';\");",
+    b"<?php call_user_func('define', $key, 'fixture-value');",
+    b"<?php call_user_func_array('define', [$key, 'fixture-value']);",
+)
+_PHP_COMPUTED_DESTRUCTURE_REPROS = (
+    b"<?php [$cfg['pass'.'word']] = ['fixture-value'];",
+    b"<?php list($cfg[$key]) = ['fixture-value'];",
+    b"<?php [[$cfg[$key]], $public] = [['fixture-value'], 'public'];",
+    b"<?php list($public, list($obj->{$key})) = ['public', ['fixture-value']];",
+)
+_PHP_COMPUTED_DEFINE_REPROS = (
+    b"<?php $k='pass'.'word'; define($k,'fixture-value');",
+    b"<?php define(base64_decode('cGFzc3dvcmQ='),'fixture-value');",
+    b"<?php define('pass'.'word', 'fixture-value');",
+    b"<?php define( /* public */ strtolower('PASSWORD'), /* public */ 'fixture-value');",
+    b"<?php define(\"$key\", 'fixture-value');",
+    b"<?php define($cfg[$key], 'fixture-value');",
+    b"<?php \\define(($cfg[$key]), 'fixture-value');",
+    b"<?php $f = 'define'; $f($key, 'fixture-value');",
+)
+
+
+@pytest.mark.parametrize(
+    "content",
+    (
+        *_PHP_COMPUTED_TAG_REPROS,
+        *_PHP_COMPUTED_HEREDOC_REPROS,
+        *_PHP_COMPUTED_FOREACH_REPROS,
+        *_PHP_COMPUTED_OPAQUE_CALL_REPROS,
+        *_PHP_COMPUTED_DESTRUCTURE_REPROS,
+        *_PHP_COMPUTED_DEFINE_REPROS,
+    ),
+)
+def test_computed_assignment_context_regressions_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
+@pytest.mark.parametrize("operator", [b"==", b"===", b"!=", b"!==", b"=>"])
+def test_computed_comparisons_and_array_keys_with_variable_rhs_are_read_only(
+    lvalue: bytes, operator: bytes
+) -> None:
+    content = b"<?php [" + lvalue + b" " + operator + b" $expected];"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"http:// <?php echo $cfg[$key]; ?>",
+        b"<?php // public ?><?php echo $cfg[$key]; ?>",
+        b"<?php /* ?> <? $cfg[$key] = 'public'; */ echo 'public';",
+        b'<?php $title = "<?php $cfg[$key] = public";',
+        b"<?php [$cfg[$key]] == $expected;",
+        b"<?php list($cfg[$key]);",
+        b"<?php [$cfg['public_name']] = ['public'];",
+        b"<?php list($cfg['public_name']) = ['public'];",
+        b"<?php define($key, '');",
+        b"<?php define(strtolower('PUBLIC_NAME'), '' /* public */);",
+        b"<?php define(strtolower('PASSWORD'), '' /* public */);",
+        b"<?php define('PASSWORD', '' /* public */);",
+        b"<?php define('pass'.'word', '');",
+        b"<?php define('PUBLIC_NAME', 'public');",
+        b"<?php defined($key); constant($key);",
+        b"<?php $f = 'define'; $f($key, '');",
+        b"<?php mycall_user_func('define', $key, 'public');",
+        b"<?php custom_assert($value);",
+        b"<?php foreach ($items as $item) { echo $cfg[$key]; }",
+        b"<?php foreach ($items as $cfg['public_name']) { }",
+        b"<?php mydefine('PUBLIC_NAME', 'public');",
+        b"<?php mydefine($cfg[$key], 'public');",
+        b"<?php customdefine($cfg[$key], 'public');",
+        b"<?php \\define('PUBLIC_NAME', 'public');",
+    ],
+)
+def test_computed_assignment_context_safe_controls_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
 
 
 @pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
@@ -1043,6 +1153,9 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
     "payload",
     [
         *_PHP_ASSIGNMENT_REPROS,
+        *_PHP_COMPUTED_TAG_REPROS,
+        *_PHP_COMPUTED_DESTRUCTURE_REPROS,
+        *_PHP_COMPUTED_DEFINE_REPROS,
         *(b"<?php " + lvalue + b" = 'fixture-value';" for lvalue in _PHP_COMPUTED_LVALUES),
         *(
             _compound_payload(lvalue, operator)
@@ -1180,6 +1293,12 @@ def test_bounded_content_methods_preserve_legitimate_control(
         b"<?php $cfg[123] = 'public-label';",
         b"<?php echo $cfg[strtolower('PASSWORD')]; $title = 'public-label';",
         b"<?php echo $obj->{$key}; $title = 'public-label';",
+        b"<?php #[A] function f() { echo $cfg[$key]; }",
+        b"<?php [$cfg['public_name']] = ['public'];",
+        b"<?php [$cfg[$key] => $expected];",
+        b"<?php $cfg[$key] === $expected;",
+        b"<?php define('PUBLIC_NAME', 'public');",
+        b"<?php define(strtolower('PASSWORD'), '');",
     ],
 )
 def test_computed_key_route_public_and_read_only_controls(
@@ -1205,6 +1324,32 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
 ) -> None:
     payload = b" " * 65536 + b"<?php $cfg['pass'.'word'] = 'fixture-value';"
     source, target, entry, memory = _memory_source(monkeypatch, payload)
+    emitted: list[bytes] = []
+    with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+        for chunk in source.iter_file_chunks(target, entry):
+            emitted.append(chunk)
+    assert emitted == []
+    assert memory.closed
+
+
+@pytest.mark.parametrize(
+    "tail",
+    (
+        _PHP_COMPUTED_TAG_REPROS[0],
+        _PHP_COMPUTED_TAG_REPROS[4],
+        _PHP_COMPUTED_HEREDOC_REPROS[0],
+        _PHP_COMPUTED_FOREACH_REPROS[0],
+        _PHP_COMPUTED_OPAQUE_CALL_REPROS[0],
+        _PHP_COMPUTED_DESTRUCTURE_REPROS[0],
+        _PHP_COMPUTED_DESTRUCTURE_REPROS[1],
+        _PHP_COMPUTED_DEFINE_REPROS[0],
+        _PHP_COMPUTED_DEFINE_REPROS[1],
+    ),
+)
+def test_late_computed_context_assignments_release_no_stream_bytes(
+    monkeypatch: pytest.MonkeyPatch, tail: bytes
+) -> None:
+    source, target, entry, memory = _memory_source(monkeypatch, b" " * 65536 + tail)
     emitted: list[bytes] = []
     with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
         for chunk in source.iter_file_chunks(target, entry):
