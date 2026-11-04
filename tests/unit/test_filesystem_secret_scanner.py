@@ -124,6 +124,19 @@ _PHP_COMPUTED_DEFINE_REPROS = (
     b"<?php \\define(($cfg[$key]), 'fixture-value');",
     b"<?php $f = 'define'; $f($key, 'fixture-value');",
 )
+_PHP_PARSER_RECENT_REPROS = (
+    b"<?php $c->setParameter(value: ('fixture'), name : 'database_password');",
+    b"<?php $c->setParameter(value: ('' . 'fixture'), name: 'database_password');",
+    b"<?php $c->setParameter(value: ('' . 'fixture'), flag: true, name : 'database_password');",
+    b"<?php $c->setParameter(value: 'fixture', public: true, name: 'database_password');",
+    b"<?php $decode=('base64_decode'); $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode='base64_decode'; $decode == 'public'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode='base64'.'_decode'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode /* alias */ = /* alias */ 'base64_decode'; "
+    b"$x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode=\"base64\\x5fdecode\"; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $" + b"x" * 130 + b"='base64_decode'; $" + b"x" * 130 + b"('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+)
 _PHP_PARSER_BYPASS_REPROS = (
     b'{"p\\u0061ssword":"fixture-value"}',
     b"""<?php $config = ["pass" . "word" => "fixture-value"];""",
@@ -208,6 +221,7 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php $c->setParameter(value: 'fixture' /* public */, name: 'database_password');",
     b"<?php $c->setParameter(value: 'fixture', /* public */ name: 'database_password');",
     b"<?php $c->setParameter(value: 'fixture'," + b" " * 600 + b"name: 'database_password');",
+    *_PHP_PARSER_RECENT_REPROS,
     b'<config><add key="password" value="fixture-value" /></config>',
     b'<config><property name="password">fixture-value</property></config>',
     b'<config><entry key="password">fixture-value</entry></config>',
@@ -1370,6 +1384,31 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
     ],
 )
 def test_secret_content_never_enters_any_backup_content_path(
+    monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
+) -> None:
+    source, target, _, memory = _memory_source(monkeypatch, payload)
+    entry = next(source.iter_entries(target))
+    if operation == "read":
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            source.read_file(target, entry)
+    elif operation == "stream":
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            next(source.iter_file_chunks(target, entry))
+    elif operation == "snapshot":
+        with pytest.raises(filesystem.FilesystemSourceError, match="no safe files"):
+            source.snapshot(target)
+    else:
+        source.root = Path("/fixture")
+        source._root_identity = (1, 1)
+        capture = source.capture(target)
+        assert capture.entries[0].classification is filesystem.FilesystemEntryClass.SECRET_EXCLUDED
+        assert capture.entries[0].sha256 is None
+    assert memory.closed
+
+
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+@pytest.mark.parametrize("payload", _PHP_PARSER_RECENT_REPROS)
+def test_recent_parser_regressions_fail_closed_in_every_source_path(
     monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
 ) -> None:
     source, target, _, memory = _memory_source(monkeypatch, payload)

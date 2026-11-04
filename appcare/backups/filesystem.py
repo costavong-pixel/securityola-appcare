@@ -292,10 +292,20 @@ class _PhpBase64DecodeScanner:
         self._quote: int | None = None
         self._literal = bytearray()
         self._aliases: set[bytes] = set()
+        self._maybe_aliases: set[bytes] = set()
         self._alias_state = "search"
         self._alias_name = bytearray()
+        self._alias_name_overflow = False
         self._alias_value = bytearray()
+        self._alias_literal = bytearray()
         self._alias_quote: int | None = None
+        self._alias_depth = 0
+        self._alias_dynamic = False
+        self._alias_comment = 0
+        self._alias_comment_star = False
+        self._alias_comment_return = "search"
+        self._alias_slash_pending = False
+        self._alias_tracking_overflow = False
 
     def feed(self, chunk: bytes) -> bool:
         for byte in chunk:
@@ -307,11 +317,62 @@ class _PhpBase64DecodeScanner:
         return False
 
     def _observe_alias(self, byte: int) -> bool:
+        if self._alias_tracking_overflow:
+            return True
+        if self._alias_comment:
+            if self._alias_comment == 1:
+                if byte in (ord("\r"), ord("\n")):
+                    self._alias_comment = 0
+                else:
+                    return False
+            elif self._alias_comment_star and byte == ord("/"):
+                self._alias_comment = 0
+                self._alias_comment_star = False
+            else:
+                self._alias_comment_star = byte == ord("*")
+            if self._alias_comment:
+                return False
+
+        if self._alias_slash_pending:
+            self._alias_slash_pending = False
+            if byte == ord("/"):
+                self._alias_comment = 1
+                return False
+            if byte == ord("*"):
+                self._alias_comment = 2
+                self._alias_comment_star = False
+                return False
+            if self._alias_comment_return != "search":
+                self._alias_mark_unknown()
+                self._alias_state = "ignore"
+                if byte == ord(";"):
+                    self._alias_reset()
+                return False
+
+        if self._alias_state == "ignore":
+            if byte == ord(";"):
+                self._alias_reset()
+            return False
+
+        if self._alias_state in {
+            "after_variable",
+            "equals_pending",
+            "equals",
+            "value_end",
+            "rhs",
+        }:
+            if byte == ord("#"):
+                self._alias_comment = 1
+                return False
+            if byte == ord("/"):
+                self._alias_slash_pending = True
+                self._alias_comment_return = self._alias_state
+                return False
+
         if self._alias_state == "variable":
             if byte in _PHP_PROPERTY_BYTES or byte >= 128:
                 if len(self._alias_name) >= self._MAX_VARIABLE_BYTES:
-                    self._alias_state = "search"
-                    self._alias_name.clear()
+                    self._alias_name_overflow = True
                     return False
                 normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
                 self._alias_name.append(normalized)
@@ -325,58 +386,222 @@ class _PhpBase64DecodeScanner:
             if byte in _WHITESPACE_BYTES:
                 return False
             if byte == ord("="):
-                self._aliases.discard(bytes(self._alias_name))
-                self._alias_state = "equals"
+                self._alias_state = "equals_pending"
                 return False
             self._alias_state = "search"
+
+        if self._alias_state == "equals_pending":
+            if byte in _WHITESPACE_BYTES:
+                return False
+            if byte in (ord("="), ord(">")):
+                # Comparisons and array arrows do not change an existing alias.
+                self._alias_state = "search"
+                self._alias_clear_name()
+                return False
+            if self._alias_name_overflow:
+                return True
+            name = bytes(self._alias_name)
+            self._aliases.discard(name)
+            self._maybe_aliases.discard(name)
+            self._alias_value.clear()
+            self._alias_depth = 0
+            self._alias_dynamic = False
+            self._alias_state = "equals"
 
         if self._alias_state == "equals":
             if byte in _WHITESPACE_BYTES:
                 return False
-            if byte in (ord("="), ord(">")):
-                self._alias_state = "search"
-                self._alias_name.clear()
+            if byte == ord("("):
+                self._alias_depth += 1
+                if self._alias_depth > 32:
+                    return True
+                self._alias_state = "rhs"
                 return False
             if byte in (ord("'"), ord('"')):
                 self._alias_quote = byte
-                self._alias_value.clear()
-                self._alias_state = "value"
+                self._alias_literal.clear()
+                self._alias_state = "literal"
                 return False
-            self._alias_state = "search"
-            self._alias_name.clear()
+            self._alias_mark_unknown()
+            self._alias_state = "ignore"
+            if byte == ord(";"):
+                self._alias_reset()
+            return False
 
-        if self._alias_state == "value":
+        if self._alias_state == "rhs":
+            if byte in _WHITESPACE_BYTES:
+                return False
+            if byte == ord("("):
+                self._alias_depth += 1
+                if self._alias_depth > 32:
+                    return True
+                return False
+            if byte == ord(")") and self._alias_depth:
+                self._alias_depth -= 1
+                if self._alias_depth == 0:
+                    self._alias_state = "value_end"
+                return False
+            if byte in (ord("'"), ord('"')):
+                self._alias_quote = byte
+                self._alias_literal.clear()
+                self._alias_state = "literal"
+                return False
+            self._alias_mark_unknown()
+            self._alias_state = "ignore"
+            if byte == ord(";"):
+                self._alias_reset()
+            return False
+
+        if self._alias_state == "literal":
             if byte == self._alias_quote:
-                if bytes(self._alias_value).strip(b"\\") in {
-                    b"base64_decode",
-                    b"\\base64_decode",
-                }:
-                    if len(self._aliases) >= self._MAX_ALIASES:
-                        return True
-                    self._aliases.add(bytes(self._alias_name))
-                self._alias_name.clear()
-                self._alias_value.clear()
+                decoded = self._decode_php_alias_literal(
+                    bytes(self._alias_literal), self._alias_quote
+                )
+                if decoded is None:
+                    self._alias_dynamic = True
+                else:
+                    if len(self._alias_value) + len(decoded) > 64:
+                        self._alias_dynamic = True
+                    else:
+                        self._alias_value.extend(decoded)
                 self._alias_quote = None
-                self._alias_state = "search"
+                self._alias_state = "value_end"
                 return False
-            if byte == ord("\\") or (self._alias_quote == ord('"') and byte == ord("$")):
-                self._alias_state = "search"
-                self._alias_name.clear()
-                self._alias_value.clear()
+            if self._alias_quote == ord('"') and byte == ord("$"):
+                self._alias_dynamic = True
+            if len(self._alias_literal) >= 64:
+                self._alias_dynamic = True
+            else:
+                self._alias_literal.append(byte)
+            return False
+
+        if self._alias_state == "value_end":
+            if byte in _WHITESPACE_BYTES:
                 return False
-            if len(self._alias_value) >= 32:
-                self._alias_state = "search"
-                self._alias_name.clear()
-                self._alias_value.clear()
+            if byte == ord("."):
+                self._alias_state = "rhs"
                 return False
-            normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
-            self._alias_value.append(normalized)
+            if byte == ord(")") and self._alias_depth:
+                self._alias_depth -= 1
+                if self._alias_depth == 0:
+                    self._alias_finalize()
+                return False
+            if byte in (ord(";"), ord(",")) and self._alias_depth == 0:
+                self._alias_finalize()
+                return False
+            # Assignment expressions can end at a closing PHP tag or before
+            # another statement without an ordinary semicolon. Finalize the
+            # static name, then let the call recognizer consume this byte.
+            if byte == ord("?") or byte == ord("$"):
+                self._alias_finalize()
+                if byte == ord("$"):
+                    self._alias_state = "variable"
+                    self._alias_name.clear()
+                    self._alias_name_overflow = False
+                return False
+            self._alias_mark_unknown()
+            self._alias_state = "ignore"
             return False
 
         if byte == ord("$"):
             self._alias_state = "variable"
             self._alias_name.clear()
+            self._alias_name_overflow = False
         return False
+
+    def _alias_clear_name(self) -> None:
+        self._alias_name.clear()
+        self._alias_name_overflow = False
+
+    def _alias_reset(self) -> None:
+        self._alias_state = "search"
+        self._alias_clear_name()
+        self._alias_value.clear()
+        self._alias_literal.clear()
+        self._alias_depth = 0
+        self._alias_dynamic = False
+
+    def _alias_mark_unknown(self) -> None:
+        if self._alias_name_overflow:
+            return
+        name = bytes(self._alias_name)
+        if not name:
+            return
+        if len(self._maybe_aliases) >= self._MAX_ALIASES and name not in self._maybe_aliases:
+            self._alias_tracking_overflow = True
+            return
+        self._maybe_aliases.add(name)
+
+    def _alias_finalize(self) -> None:
+        name = bytes(self._alias_name)
+        value = bytes(self._alias_value).replace(b"\\", b"").lower()
+        if self._alias_dynamic:
+            self._alias_mark_unknown()
+        elif value in {b"base64_decode", b"\\base64_decode"}:
+            if len(self._aliases) >= self._MAX_ALIASES and name not in self._aliases:
+                self._alias_mark_unknown()
+            else:
+                self._aliases.add(name)
+                self._maybe_aliases.discard(name)
+        else:
+            self._aliases.discard(name)
+            self._maybe_aliases.discard(name)
+        self._alias_reset()
+
+    @staticmethod
+    def _decode_php_alias_literal(raw: bytes, quote: int) -> bytes | None:
+        decoded = bytearray()
+        index = 0
+        while index < len(raw):
+            byte = raw[index]
+            index += 1
+            if byte == ord("$") and quote == ord('"'):
+                return None
+            if byte != ord("\\") or index == len(raw):
+                decoded.append(byte)
+                continue
+            escaped = raw[index]
+            if quote == ord("'"):
+                if escaped in (ord("\\"), ord("'")):
+                    decoded.append(escaped)
+                    index += 1
+                else:
+                    decoded.append(byte)
+                continue
+            index += 1
+            simple = {
+                ord("n"): 10,
+                ord("r"): 13,
+                ord("t"): 9,
+                ord("v"): 11,
+                ord("e"): 27,
+                ord("f"): 12,
+                ord("\\"): ord("\\"),
+                ord("$"): ord("$"),
+                ord('"'): ord('"'),
+            }
+            if escaped in simple:
+                decoded.append(simple[escaped])
+            elif escaped == ord("x"):
+                start = index
+                while (
+                    index < len(raw)
+                    and index - start < 2
+                    and raw[index] in b"0123456789abcdefABCDEF"
+                ):
+                    index += 1
+                if index == start:
+                    decoded.extend((ord("\\"), escaped))
+                else:
+                    decoded.append(int(raw[start:index], 16))
+            elif escaped in b"01234567":
+                start = index - 1
+                while index < len(raw) and index - start < 3 and raw[index] in b"01234567":
+                    index += 1
+                decoded.append(int(raw[start:index], 8) & 0xFF)
+            else:
+                decoded.extend((ord("\\"), escaped))
+        return bytes(decoded)
 
     def _observe_call(self, byte: int) -> bool:
         if self._phase == "literal":
@@ -457,7 +682,10 @@ class _PhpBase64DecodeScanner:
             word = bytes(self._word)
             is_decoder = not self._word_overflow and (
                 (not self._word_is_variable and word == b"base64_decode")
-                or (self._word_is_variable and word in self._aliases)
+                or (
+                    self._word_is_variable
+                    and (word in self._aliases or word in self._maybe_aliases)
+                )
             )
             self._word.clear()
             self._word_overflow = False
@@ -1503,6 +1731,8 @@ class _NamedCredentialArgumentScanner:
                         self._name_value.clear()
                 elif self._state == "value_string":
                     self._value_nonempty = True
+                elif self._state == "value_expr" and self._quote_return_state == "value_expr":
+                    self._value_nonempty = True
                 elif self._state == "name_string":
                     normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
                     self._name_value.append(normalized)
@@ -1614,6 +1844,11 @@ class _NamedCredentialArgumentScanner:
                     self._state = "name_gap"
                     self._token.clear()
                     continue
+                if byte == ord(")") and not self._depth:
+                    self._state = "search"
+                    self._token.clear()
+                    self._value_nonempty = False
+                    continue
                 if byte == ord(";") and not self._depth:
                     self._state = "search"
                     self._token.clear()
@@ -1629,6 +1864,11 @@ class _NamedCredentialArgumentScanner:
                 if byte == ord(",") and not self._depth:
                     self._state = "name_gap"
                     self._token.clear()
+                    continue
+                if byte == ord(")") and not self._depth:
+                    self._state = "search"
+                    self._token.clear()
+                    self._value_nonempty = False
                     continue
                 if byte in (ord("'"), ord('"')):
                     self._quote = byte
@@ -1651,8 +1891,23 @@ class _NamedCredentialArgumentScanner:
                     self._token.append(normalized)
                     self._state = "name_token"
                     continue
-                self._state = "search"
-                self._token.clear()
+                if byte in (ord("("), ord("'"), ord('"')):
+                    self._state = "other_arg"
+                    self._depth.clear()
+                    self._quote_return_state = "other_arg"
+                    if byte == ord("("):
+                        self._depth.append(ord(")"))
+                    else:
+                        self._quote = byte
+                        self._escape = False
+                    continue
+                if byte == ord(")"):
+                    self._state = "search"
+                    self._token.clear()
+                    self._value_nonempty = False
+                    continue
+                self._state = "other_arg"
+                self._depth.clear()
                 continue
 
             if self._state == "name_token":
@@ -1661,13 +1916,92 @@ class _NamedCredentialArgumentScanner:
                         normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
                         self._token.append(normalized)
                     continue
-                if self._token == b"name" and byte == ord(":"):
+                if byte == ord(","):
+                    self._state = "name_gap"
+                    self._token.clear()
+                    continue
+                if byte == ord(")"):
+                    self._state = "search"
+                    self._token.clear()
+                    self._value_nonempty = False
+                    continue
+                if byte in _WHITESPACE_BYTES:
+                    self._state = "name_colon_gap" if self._token == b"name" else "other_colon_gap"
+                    continue
+                if byte == ord(":"):
+                    if self._token == b"name":
+                        self._state = "name_value_start"
+                        self._name_value.clear()
+                        self._depth.clear()
+                    else:
+                        self._state = "other_arg"
+                        self._depth.clear()
+                    continue
+                if self._token == b"name":
+                    self._state = "search"
+                    self._token.clear()
+                else:
+                    self._state = "other_arg"
+                    self._depth.clear()
+                continue
+
+            if self._state == "name_colon_gap":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord(":"):
                     self._state = "name_value_start"
                     self._name_value.clear()
                     self._depth.clear()
-                else:
+                    continue
+                self._state = "search"
+                self._token.clear()
+                continue
+
+            if self._state == "other_colon_gap":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord(","):
+                    self._state = "name_gap"
+                    self._token.clear()
+                    continue
+                if byte == ord(")"):
                     self._state = "search"
                     self._token.clear()
+                    self._value_nonempty = False
+                    continue
+                if byte == ord(":"):
+                    self._state = "other_arg"
+                    self._depth.clear()
+                    continue
+                self._state = "other_arg"
+                self._depth.clear()
+
+            if self._state == "other_arg":
+                if byte in (ord("'"), ord('"')):
+                    self._quote = byte
+                    self._escape = False
+                    self._quote_return_state = "other_arg"
+                    continue
+                if byte in (ord("("), ord("["), ord("{")):
+                    if len(self._depth) >= 128:
+                        return True
+                    self._depth.append(
+                        {ord("("): ord(")"), ord("["): ord("]"), ord("{"): ord("}")}[byte]
+                    )
+                    continue
+                if byte in (ord(")"), ord("]"), ord("}")):
+                    if self._depth and self._depth[-1] == byte:
+                        self._depth.pop()
+                        continue
+                    if byte == ord(")") and not self._depth:
+                        self._state = "search"
+                        self._token.clear()
+                        self._value_nonempty = False
+                    continue
+                if byte == ord(",") and not self._depth:
+                    self._state = "name_gap"
+                    self._token.clear()
+                    continue
                 continue
 
             if self._state == "name_value_after_literal":
