@@ -323,6 +323,8 @@ class _ComputedKeyAssignmentScanner:
         self._json_decode_depth = 0
         self._parser_first_arg_pending = False
         self._parser_first_arg_literal_seen = False
+        self._parser_first_arg_after_literal = False
+        self._parser_first_arg_literal_quote: int | None = None
         self._parser_first_arg_group_depth = 0
         self._callable_variable = False
         self._foreach_as_pending = False
@@ -420,6 +422,13 @@ class _ComputedKeyAssignmentScanner:
             self._comment = 0 if byte in b"\r\n" else 2
             return False
         if self._quote is not None:
+            if self._parser_first_arg_literal_quote is not None:
+                # Interpolation and escapes change the runtime parser input;
+                # this recognizer only reasons about literal source bytes.
+                if byte == ord("\\") or (
+                    self._parser_first_arg_literal_quote == ord('"') and byte == ord("$")
+                ):
+                    return True
             if self._parse_str_active and byte == ord("%"):
                 # parse_str URL-decodes quoted input, so even a credential
                 # name split across percent escapes must fail closed.
@@ -455,6 +464,9 @@ class _ComputedKeyAssignmentScanner:
             elif byte == ord("\\"):
                 self._escape = True
             elif byte == self._quote:
+                if self._parser_first_arg_literal_quote == self._quote:
+                    self._parser_first_arg_literal_quote = None
+                    self._parser_first_arg_after_literal = True
                 self._quote = None
                 if self._state == "key" and self._literal == "quoted":
                     self._literal = "done"
@@ -499,6 +511,8 @@ class _ComputedKeyAssignmentScanner:
             self._json_decode_depth = 0
             self._parser_first_arg_pending = False
             self._parser_first_arg_literal_seen = False
+            self._parser_first_arg_after_literal = False
+            self._parser_first_arg_literal_quote = None
             self._parser_first_arg_group_depth = 0
         if self._parse_str_active and byte == ord("%"):
             # parse_str URL-decodes its input. Do not allow percent-escaped
@@ -506,12 +520,29 @@ class _ComputedKeyAssignmentScanner:
             return True
 
         parser_active = self._parse_str_active or self._json_decode_active
-        if parser_active and self._parser_first_arg_pending:
+        if parser_active and self._parser_first_arg_after_literal:
+            if byte in _WHITESPACE_BYTES or byte in (ord("/"), ord("#")):
+                pass
+            elif byte == ord(")") and self._parser_first_arg_group_depth:
+                self._parser_first_arg_group_depth -= 1
+            elif byte == ord(")"):
+                self._parser_first_arg_after_literal = False
+                self._parser_first_arg_pending = False
+            elif byte == ord(",") and not self._parser_first_arg_group_depth:
+                self._parser_first_arg_after_literal = False
+                self._parser_first_arg_pending = False
+            else:
+                # A parser input may contain exactly one literal (optionally
+                # parenthesized). Concatenation or any other expression can
+                # synthesize a credential key outside source-visible text.
+                return True
+        elif parser_active and self._parser_first_arg_pending:
             if byte in _WHITESPACE_BYTES or byte in (ord("/"), ord("#")):
                 pass
             elif byte in (ord("'"), ord('"')):
                 self._parser_first_arg_pending = False
                 self._parser_first_arg_literal_seen = True
+                self._parser_first_arg_literal_quote = byte
             elif byte == ord("("):
                 self._parser_first_arg_group_depth += 1
                 if self._parser_first_arg_group_depth > 128:
@@ -519,7 +550,7 @@ class _ComputedKeyAssignmentScanner:
             elif byte == ord(")") and self._parser_first_arg_group_depth:
                 self._parser_first_arg_group_depth -= 1
             elif byte == ord(","):
-                if not self._parser_first_arg_literal_seen:
+                if not self._parser_first_arg_literal_seen or self._parser_first_arg_group_depth:
                     return True
                 self._parser_first_arg_pending = False
             else:
@@ -542,10 +573,14 @@ class _ComputedKeyAssignmentScanner:
                 self._parse_str_depth -= 1
                 if self._parse_str_depth <= 0:
                     self._parse_str_active = False
+                    self._parser_first_arg_after_literal = False
+                    self._parser_first_arg_literal_quote = None
             if self._json_decode_active:
                 self._json_decode_depth -= 1
                 if self._json_decode_depth <= 0:
                     self._json_decode_active = False
+                    self._parser_first_arg_after_literal = False
+                    self._parser_first_arg_literal_quote = None
 
         # Destructuring writes can target a secret-named variable without an
         # ordinary assignment token (for example, ``[$password] = $values``).
@@ -650,12 +685,16 @@ class _ComputedKeyAssignmentScanner:
                 self._parse_str_depth = 1
                 self._parser_first_arg_pending = True
                 self._parser_first_arg_literal_seen = False
+                self._parser_first_arg_after_literal = False
+                self._parser_first_arg_literal_quote = None
                 self._parser_first_arg_group_depth = 0
             if not self._function_word_overflow and function_word == b"json_decode":
                 self._json_decode_active = True
                 self._json_decode_depth = 1
                 self._parser_first_arg_pending = True
                 self._parser_first_arg_literal_seen = False
+                self._parser_first_arg_after_literal = False
+                self._parser_first_arg_literal_quote = None
                 self._parser_first_arg_group_depth = 0
             if (
                 (self._parse_str_active or self._json_decode_active)
@@ -1460,7 +1499,9 @@ class _NamedCredentialArgumentScanner:
 class _XmlSecretValueScanner:
     """Fail closed on credential-like XML elements and attribute mappings."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, scan_comments: bool = True) -> None:
+        self._scan_comments = scan_comments
+        self._comment_scanner: _XmlSecretValueScanner | None = None
         self._state = "text"
         self._tag_name = bytearray()
         self._tag_buffer = bytearray()
@@ -1611,18 +1652,30 @@ class _XmlSecretValueScanner:
             elif self._state == "declaration_start":
                 self._bang_prefix.append(byte)
                 if bytes(self._bang_prefix) == b"--":
-                    self._state = "comment"
-                    self._skip_tail.clear()
+                    if self._scan_comments:
+                        # Comments are ordinary backup bytes. Parse their XML
+                        # structure with a bounded non-recursive scanner so
+                        # credentials cannot be hidden inside comment syntax.
+                        self._comment_scanner = _XmlSecretValueScanner(scan_comments=False)
+                        self._state = "comment"
+                        self._skip_tail.clear()
+                    else:
+                        # While scanning another comment, treat nested markup
+                        # as ordinary text and keep looking for credential tags.
+                        self._state = "text"
                 elif not b"--".startswith(self._bang_prefix):
                     self._state = "declaration"
                     if byte == ord(">"):
                         self._state = "text"
             elif self._state == "comment":
+                if self._comment_scanner is not None and self._comment_scanner.feed(bytes((byte,))):
+                    return True
                 self._skip_tail.append(byte)
                 del self._skip_tail[:-3]
                 if self._skip_tail.endswith(b"-->"):
                     self._state = "text"
                     self._skip_tail.clear()
+                    self._comment_scanner = None
             elif self._state == "declaration":
                 if byte == ord(">"):
                     self._state = "text"
@@ -1860,6 +1913,11 @@ class _SecretContentScanner:
 
         for match in _BASE64_CANDIDATE_PATTERN.finditer(content):
             candidate = match.group()
+            if len(candidate) % 4 == 1:
+                # PHP's non-strict decoder accepts unpadded base64 values. A
+                # length congruent to one cannot be repaired by padding.
+                continue
+            candidate += b"=" * ((-len(candidate)) % 4)
             try:
                 decoded = base64.b64decode(candidate, validate=True)
             except (ValueError, binascii.Error):
