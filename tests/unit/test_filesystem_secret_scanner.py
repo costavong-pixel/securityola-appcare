@@ -125,6 +125,7 @@ _PHP_COMPUTED_DEFINE_REPROS = (
     b"<?php $f = 'define'; $f($key, 'fixture-value');",
 )
 _PHP_PARSER_BYPASS_REPROS = (
+    b'{"p\\u0061ssword":"fixture-value"}',
     b"""<?php $config = ["pass" . "word" => "fixture-value"];""",
     b"""<?php $config = ["pa" . "ssword" => "fixture-value"];""",
     b"""<?php $config = ["pa" . "ssw\\x6frd" => "fixture-value"];""",
@@ -177,6 +178,31 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php json_decode(hex2bin('7b2270617373776f7264223a2266697874757265227d'), true);",
     b'<?php unserialize(\'a:1:{s:8:"password";s:7:"fixture";}\');',
     b"<config><password>fixture-value</password></config>",
+    b"<?php parse_str(strrev('eulav-erutxif=drowssap'), $cfg);",
+    b"<?php parse_str(pack('H*', '70617373776f72643d66697874757265'), $cfg);",
+    b'<?php json_decode(strrev(\'}"erutxif":"drowssap"{\'), true);',
+    b"<?php $s=base64_decode('cGFzc3dvcmQ9Zml4dHVyZQ=='); parse_str($s,$cfg);",
+    b"<?php $s=base64_decode('eyJwYXNzd29yZCI6ImZpeHR1cmUifQ=='); $cfg=json_decode($s,true);",
+    b"<?php use function parse_str as p; p('pa%73sword=fixture',$cfg);",
+    b"<?php use function base64_decode as decode; "
+    b"parse_str(decode('cGFzc3dvcmQ9Zml4dHVyZQ=='),$cfg);",
+    b"<?php $cfg = [strrev('drowssap') => 'fixture'];",
+    b"<?php $cfg = array(strrev('drowssap') => 'fixture');",
+    b"<?php $cfg = array /* public */ (strrev('drowssap') => 'fixture');",
+    b"<?php $cfg = [chr(112).chr(97).chr(115).chr(115).chr(119).chr(111) "
+    b".chr(114).chr(100) => 'fixture'];",
+    b"<?php $c->setParameter(value: ('fixture'), name: 'database_password');",
+    b"<?php $c->setParameter(value: strval('fixture'), name: 'database_password');",
+    b"<?php $c->setParameter(value: 'fixture' /* public */, name: 'database_password');",
+    b"<?php $c->setParameter(value: 'fixture', /* public */ name: 'database_password');",
+    b"<?php $c->setParameter(value: 'fixture'," + b" " * 600 + b"name: 'database_password');",
+    b'<config><add key="password" value="fixture-value" /></config>',
+    b'<config><property name="password">fixture-value</property></config>',
+    b'<config><entry key="password">fixture-value</entry></config>',
+    b'<config><property name="password" value="fixture"/></config>',
+    b'<config><password value="fixture"/></config>',
+    b"<config><" + b"x" * 300 + b"password>fixture</" + b"x" * 300 + b"password></config>",
+    b"<?php echo '<password>fixture-value</password>'; ?>",
 )
 
 
@@ -1076,7 +1102,7 @@ class _MemoryFile:
 
 
 def _memory_source(
-    monkeypatch: pytest.MonkeyPatch, payload: bytes
+    monkeypatch: pytest.MonkeyPatch, payload: bytes, *, relative_path: str = "public.txt"
 ) -> tuple[
     filesystem.LinuxFilesystemBackupSource, BackupTarget, filesystem.FilesystemEntry, _MemoryFile
 ]:
@@ -1086,7 +1112,7 @@ def _memory_source(
     source.limits = filesystem.FilesystemSourceLimits(chunk_bytes=257)
     source._stream_budget = filesystem._CaptureByteBudget(source.limits.max_total_bytes)
     baseline = BaselineEntry(
-        "public.txt",
+        relative_path,
         "file",
         len(payload),
         0o644,
@@ -1349,6 +1375,26 @@ def test_baseline_exclusion_cannot_be_overridden_by_caller_supplied_safe_entry(
     assert memory.position == 0
 
 
+def test_forged_safe_classification_cannot_read_metadata_only_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b'<appSettings><add key="password" value="fixture-value" /></appSettings>'
+    source, target, entry, memory = _memory_source(
+        monkeypatch, payload, relative_path="example.xml"
+    )
+    metadata = os.fstat(102)
+    assert source._classify_metadata("example.xml", metadata).classification is (
+        filesystem.FilesystemEntryClass.CONFIG_METADATA_ONLY
+    )
+
+    forged = replace(entry, classification=filesystem.FilesystemEntryClass.SAFE_FILE)
+    with pytest.raises(filesystem.FilesystemSourceError, match="not readable"):
+        source.read_file(target, forged)
+    with pytest.raises(filesystem.FilesystemSourceError, match="not readable"):
+        tuple(source.iter_file_chunks(target, forged))
+    assert memory.position == 0
+
+
 @pytest.mark.parametrize("operation", ["read", "snapshot", "capture"])
 def test_bounded_content_methods_preserve_legitimate_control(
     monkeypatch: pytest.MonkeyPatch, operation: str
@@ -1412,6 +1458,39 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
         for chunk in source.iter_file_chunks(target, entry):
             emitted.append(chunk)
     assert emitted == []
+    assert memory.closed
+
+
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+def test_reversed_named_argument_gap_larger_than_source_chunk_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    payload = (
+        b"<?php $c->setParameter(value: 'fixture',"
+        + b" " * (1024 * 1024 + 2048)
+        + b"name: 'database_password');"
+    )
+    source, target, entry, memory = _memory_source(monkeypatch, payload)
+    source.limits = filesystem.FilesystemSourceLimits(chunk_bytes=1024 * 1024)
+    memory.short_read = 1024 * 1024
+    if operation == "read":
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            source.read_file(target, entry)
+    elif operation == "stream":
+        emitted: list[bytes] = []
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            for chunk in source.iter_file_chunks(target, entry):
+                emitted.append(chunk)
+        assert emitted == []
+    elif operation == "snapshot":
+        with pytest.raises(filesystem.FilesystemSourceError, match="no safe files"):
+            source.snapshot(target)
+    else:
+        source.root = Path("/fixture")
+        source._root_identity = (1, 1)
+        capture = source.capture(target)
+        assert capture.entries[0].classification is filesystem.FilesystemEntryClass.SECRET_EXCLUDED
+        assert capture.entries[0].sha256 is None
     assert memory.closed
 
 
