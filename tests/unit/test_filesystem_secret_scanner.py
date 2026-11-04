@@ -137,6 +137,11 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php ('de'.'fine')('pass'.'word','fixture-value');",
     b"<?php $a='\\\\define'; ($a)('pass'.'word','fixture-value');",
     b"<?php $cfg[`printf password`] = 'fixture-value';",
+    b"<?php $cfg = [('pass' . 'word') => 'fixture-value'];",
+    b"<?php list($cfg['password']) = ['fixture-value'];",
+    b"<?php [$cfg['password']] = ['fixture-value'];",
+    b'<?php define(...["PASSWORD", "fixture-value"]);',
+    b'<?php parse_str("password=fixture-value", $arr);',
 )
 
 
@@ -173,6 +178,8 @@ def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes)
         b"""<?php $config = ["public" . "_name" => "fixture-value"];""",
         b"""<?php $label = "pass" . "word";""",
         b"""<?php $config = ["public" . "_name" => "fixture-value", "title" => "Public"];""",
+        b"<?php $cfg = [('public' . '_name') => 'fixture-value'];",
+        b'<?php parse_str("public=label", $arr);',
     ],
 )
 def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> None:
@@ -1391,6 +1398,11 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
         _PHP_PARSER_BYPASS_REPROS[5],
         _PHP_PARSER_BYPASS_REPROS[7],
         _PHP_PARSER_BYPASS_REPROS[9],
+        _PHP_PARSER_BYPASS_REPROS[12],
+        _PHP_PARSER_BYPASS_REPROS[13],
+        _PHP_PARSER_BYPASS_REPROS[14],
+        _PHP_PARSER_BYPASS_REPROS[15],
+        _PHP_PARSER_BYPASS_REPROS[16],
     ),
 )
 def test_late_computed_context_assignments_release_no_stream_bytes(
