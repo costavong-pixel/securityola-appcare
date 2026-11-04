@@ -89,10 +89,20 @@ _SECRET_JSON_VALUE_PATTERN: Final = re.compile(
 _SECRET_ARGUMENT_VALUE_PATTERN: Final = re.compile(
     rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb")[\"']?\s*,\s*([\"'])(?=[^\"'])[^\"']{1,128}"
 )
+_SECRET_NAMED_ARGUMENT_VALUE_PATTERN: Final = re.compile(
+    rb"(?is)\bvalue\s*:\s*([\"'])(?=[^\"'])[^\"']{1,128}[\"']\s*,\s*name\s*:\s*[\"']?(?:"
+    + SECRET_IDENTIFIER_PATTERN_BYTES
+    + rb")"
+)
 _SECRET_ARROW_VALUE_PATTERN: Final = re.compile(
     rb"(?i)(?:"
     + SECRET_IDENTIFIER_PATTERN_BYTES
     + rb")[\"']?\s*\)*\s*=>\s*([\"'])(?=[^\"'])[^\"']{1,128}"
+)
+_SECRET_SERIALIZED_VALUE_PATTERN: Final = re.compile(
+    rb"(?is)s:\d+:[\"'](?:"
+    + SECRET_IDENTIFIER_PATTERN_BYTES
+    + rb")[\"'];\s*s:\d+:[\"'](?=[^\"'])[^\"']{1,128}"
 )
 _PHP_LITERAL_CONCAT_PATTERN: Final = re.compile(rb"(['\"])(?:\s*\)\s*\.\s*\(\s*|\s*\.\s*)(['\"])")
 _DEFINE_SECRET_TAIL_BYTES: Final = 128
@@ -122,7 +132,12 @@ _OPAQUE_PHP_CALLS: Final = frozenset(
         b"eval",
         b"forward_static_call",
         b"forward_static_call_array",
+        b"hex2bin",
+        b"unserialize",
     }
+)
+_OPAQUE_SECRET_DECODERS: Final = frozenset(
+    {b"base64_decode", b"hex2bin", b"rawurldecode", b"str_rot13", b"urldecode"}
 )
 
 
@@ -282,6 +297,7 @@ class _ComputedKeyAssignmentScanner:
         self._destructure_property_active = False
         self._destructure_property_name = bytearray()
         self._parse_str_active = False
+        self._json_decode_active = False
         self._callable_variable = False
         self._foreach_as_pending = False
         self._foreach_target_active = False
@@ -378,6 +394,10 @@ class _ComputedKeyAssignmentScanner:
             self._comment = 0 if byte in b"\r\n" else 2
             return False
         if self._quote is not None:
+            if self._parse_str_active and byte == ord("%"):
+                # parse_str URL-decodes quoted input, so even a credential
+                # name split across percent escapes must fail closed.
+                return True
             if self._state == "key" and self._key_define:
                 if byte == ord("\\"):
                     # An escaped constant name needs runtime decoding; do not
@@ -448,6 +468,11 @@ class _ComputedKeyAssignmentScanner:
 
         if byte == ord(";"):
             self._parse_str_active = False
+            self._json_decode_active = False
+        if self._parse_str_active and byte == ord("%"):
+            # parse_str URL-decodes its input. Do not allow percent-escaped
+            # credential names to bypass the literal recognizer.
+            return True
 
         # Destructuring writes can target a secret-named variable without an
         # ordinary assignment token (for example, ``[$password] = $values``).
@@ -549,10 +574,12 @@ class _ComputedKeyAssignmentScanner:
                 return True
             if not self._function_word_overflow and function_word == b"parse_str":
                 self._parse_str_active = True
+            if not self._function_word_overflow and function_word == b"json_decode":
+                self._json_decode_active = True
             if (
-                self._parse_str_active
+                (self._parse_str_active or self._json_decode_active)
                 and not self._function_word_overflow
-                and function_word == b"base64_decode"
+                and function_word in _OPAQUE_SECRET_DECODERS
             ):
                 return True
             self._lex_word.clear()
@@ -834,6 +861,166 @@ class _ComputedKeyAssignmentScanner:
         return self._advance(byte)
 
 
+class _XmlSecretValueScanner:
+    """Fail closed on non-empty XML elements with credential-like tag names."""
+
+    def __init__(self) -> None:
+        self._state = "text"
+        self._tag_name = bytearray()
+        self._tag_name_secret = False
+        self._tag_closing = False
+        self._tag_quote: int | None = None
+        self._tag_attribute_bytes = 0
+        self._active_name = b""
+        self._close_expected = b""
+        self._close_progress = 0
+        self._skip_tail = bytearray()
+        self._bang_prefix = bytearray()
+
+    def feed(self, chunk: bytes) -> bool:
+        for byte in chunk:
+            if self._state == "text":
+                if byte == ord("<"):
+                    self._state = "tag_start"
+                    self._tag_name.clear()
+                    self._tag_name_secret = False
+                    self._tag_closing = False
+                    self._tag_quote = None
+            elif self._state == "tag_start":
+                if byte == ord("/"):
+                    self._tag_closing = True
+                    self._state = "tag_name"
+                elif byte == ord("!"):
+                    self._state = "declaration_start"
+                    self._bang_prefix.clear()
+                elif byte == ord("?"):
+                    self._state = "processing_instruction"
+                    self._skip_tail.clear()
+                elif byte in _WHITESPACE_BYTES:
+                    continue
+                elif byte in _PHP_PROPERTY_BYTES or byte in b":." or byte >= 128:
+                    if self._append_xml_tag_name(byte):
+                        return True
+                    self._state = "tag_name"
+                else:
+                    self._state = "text"
+            elif self._state == "tag_name":
+                if byte in _PHP_PROPERTY_BYTES or byte in b":." or byte >= 128:
+                    if self._append_xml_tag_name(byte):
+                        return True
+                    continue
+                if self._tag_name_secret and not self._tag_closing:
+                    self._active_name = bytes(self._tag_name)
+                    if byte == ord(">"):
+                        self._state = "secret_value"
+                    elif byte in _WHITESPACE_BYTES:
+                        self._state = "secret_attributes"
+                        self._tag_attribute_bytes = 0
+                        self._tag_quote = None
+                    elif byte == ord("/"):
+                        self._state = "secret_self_close"
+                    else:
+                        self._state = "generic_tag"
+                        self._tag_quote = None
+                elif byte == ord(">"):
+                    self._state = "text"
+                else:
+                    self._state = "generic_tag"
+                    self._tag_quote = byte if byte in (ord("'"), ord('"')) else None
+            elif self._state == "secret_attributes":
+                self._tag_attribute_bytes += 1
+                if self._tag_attribute_bytes > 4096:
+                    return True
+                if self._tag_quote is not None:
+                    if byte == self._tag_quote:
+                        self._tag_quote = None
+                elif byte in (ord("'"), ord('"')):
+                    self._tag_quote = byte
+                elif byte == ord(">"):
+                    self._state = "secret_value"
+                elif byte == ord("/"):
+                    self._state = "secret_self_close"
+            elif self._state == "secret_self_close":
+                if byte == ord(">"):
+                    self._active_name = b""
+                    self._state = "text"
+                elif byte not in _WHITESPACE_BYTES:
+                    return True
+            elif self._state == "generic_tag":
+                if self._tag_quote is not None:
+                    if byte == self._tag_quote:
+                        self._tag_quote = None
+                elif byte in (ord("'"), ord('"')):
+                    self._tag_quote = byte
+                elif byte == ord(">"):
+                    self._state = "text"
+            elif self._state == "secret_value":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte != ord("<"):
+                    return True
+                self._close_expected = b"</" + self._active_name.lower()
+                self._close_progress = 1
+                self._state = "secret_close"
+            elif self._state == "secret_close":
+                if self._close_progress >= len(self._close_expected):
+                    if byte in _WHITESPACE_BYTES:
+                        self._state = "secret_close_end"
+                    elif byte == ord(">"):
+                        self._active_name = b""
+                        self._state = "text"
+                    else:
+                        return True
+                else:
+                    expected = self._close_expected[self._close_progress]
+                    actual = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    if actual != expected:
+                        return True
+                    self._close_progress += 1
+            elif self._state == "secret_close_end":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte != ord(">"):
+                    return True
+                self._active_name = b""
+                self._state = "text"
+            elif self._state == "declaration_start":
+                self._bang_prefix.append(byte)
+                if bytes(self._bang_prefix) == b"--":
+                    self._state = "comment"
+                    self._skip_tail.clear()
+                elif not b"--".startswith(self._bang_prefix):
+                    self._state = "declaration"
+                    if byte == ord(">"):
+                        self._state = "text"
+            elif self._state == "comment":
+                self._skip_tail.append(byte)
+                del self._skip_tail[:-3]
+                if self._skip_tail.endswith(b"-->"):
+                    self._state = "text"
+                    self._skip_tail.clear()
+            elif self._state == "declaration":
+                if byte == ord(">"):
+                    self._state = "text"
+            elif self._state == "processing_instruction":
+                self._skip_tail.append(byte)
+                del self._skip_tail[:-2]
+                if self._skip_tail.endswith(b"?>"):
+                    self._state = "text"
+                    self._skip_tail.clear()
+        return False
+
+    def _append_xml_tag_name(self, byte: int) -> bool:
+        if len(self._tag_name) >= 256:
+            return self._tag_name_secret
+        normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+        self._tag_name.append(normalized)
+        self._tag_name_secret |= bool(_SECRET_KEY_FRAGMENT_PATTERN.search(self._tag_name))
+        # A pathological credential-like tag name is not retained or allowed
+        # to escape the bounded parser.
+        return len(self._tag_name) == 256 and self._tag_name_secret
+
+
 class _SecretContentScanner:
     """Scan bounded chunks, including long PHP ``define`` expressions.
 
@@ -843,6 +1030,7 @@ class _SecretContentScanner:
 
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
+        self._xml_secrets = _XmlSecretValueScanner()
         self._computed_keys = _ComputedKeyAssignmentScanner()
         self._source_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._found = False
@@ -869,6 +1057,7 @@ class _SecretContentScanner:
         self._assignment_comment_star = False
         self._php_tag_match = 0
         self._quoted_key_state = 0
+        self._quoted_key_parenthesis_depth = 0
         self._quoted_key_operator = b""
         self._quoted_key_quote = 0
         self._quoted_key_token = bytearray()
@@ -907,6 +1096,9 @@ class _SecretContentScanner:
         source = (
             self._source_decoder.decode(chunk).translate(_UNICODE_CASE_TRANSLATION).encode("utf-8")
         )
+        if self._xml_secrets.feed(source):
+            self._found = True
+            return True
         self._found = (
             self._computed_keys.feed(source)
             or self._scan_assignments(source)
@@ -938,7 +1130,9 @@ class _SecretContentScanner:
             _SECRET_KEY_VALUE_PATTERN.search(joined)
             or _SECRET_JSON_VALUE_PATTERN.search(joined)
             or _SECRET_ARGUMENT_VALUE_PATTERN.search(joined)
+            or _SECRET_NAMED_ARGUMENT_VALUE_PATTERN.search(joined)
             or _SECRET_ARROW_VALUE_PATTERN.search(joined)
+            or _SECRET_SERIALIZED_VALUE_PATTERN.search(joined)
         )
 
     def _scan_assignments(self, chunk: bytes) -> bool:
@@ -1231,7 +1425,7 @@ class _SecretContentScanner:
                     continue
                 if self._quoted_key_state in (3, 5):
                     return True
-                if self._quoted_key_state not in (7, 10, 15):
+                if self._quoted_key_state not in (7, 10, 15, 17):
                     self._quoted_key_state = 0
             elif self._quoted_key_comment == 2:
                 if byte in (ord("\r"), ord("\n")):
@@ -1241,7 +1435,7 @@ class _SecretContentScanner:
                 if was_line_context and byte in (ord("\r"), ord("\n")):
                     self._quoted_key_comment = 0
                     self._quoted_key_comment_star = False
-                    if self._quoted_key_state != 15:
+                    if self._quoted_key_state not in (15, 17):
                         self._quoted_key_state = 0
                     continue
                 if self._quoted_key_comment_star and byte == ord("/"):
@@ -1313,7 +1507,10 @@ class _SecretContentScanner:
                         continue
                     self._quoted_key_state = 0
                     continue
-                if not self._quoted_key_concat_stack and byte in b",;":
+                if not self._quoted_key_concat_stack and byte == ord(","):
+                    self._quoted_key_state = 15 if self._quoted_key_concat_secret else 0
+                    continue
+                if not self._quoted_key_concat_stack and byte == ord(";"):
                     self._quoted_key_state = 0
                     continue
                 if byte == ord("=") and not self._quoted_key_concat_stack:
@@ -1365,6 +1562,9 @@ class _SecretContentScanner:
                     # Keep grouped string literals eligible for a later
                     # concatenation operator.
                     continue
+                if byte == ord(",") and self._quoted_key_token_secret:
+                    self._quoted_key_state = 15
+                    continue
                 if byte == ord("."):
                     self._quoted_key_concat_stack.clear()
                     self._quoted_key_concat_quote = None
@@ -1408,8 +1608,46 @@ class _SecretContentScanner:
                     self._quoted_key_state = 0
                 elif byte not in _WHITESPACE_BYTES:
                     return True
+            elif self._quoted_key_state == 17:
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord(")"):
+                    if self._quoted_key_parenthesis_depth == 128:
+                        return True
+                    self._quoted_key_parenthesis_depth += 1
+                elif byte == ord(","):
+                    self._quoted_key_state = 15
+                elif byte == ord("/"):
+                    self._quoted_key_comment = 1
+                elif byte == ord("#"):
+                    self._quoted_key_comment = 2
+                elif byte == ord("."):
+                    self._quoted_key_concat_stack.clear()
+                    self._quoted_key_concat_quote = None
+                    self._quoted_key_concat_escape = False
+                    self._quoted_key_concat_equal = False
+                    self._quoted_key_concat_token = self._quoted_key_token.copy()
+                    self._quoted_key_concat_secret = self._quoted_key_token_secret or bool(
+                        _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(self._quoted_key_token)
+                    )
+                    self._quoted_key_concat_unknown = False
+                    self._quoted_key_state = 12
+                elif byte == ord("'") or byte == ord('"'):
+                    self._quoted_key_state = 0
+                    self._quoted_key_quote = byte
+                    self._quoted_key_token.clear()
+                    self._quoted_key_escape.clear()
+                    self._quoted_key_decoder.reset()
+                    self._quoted_key_token_secret = False
+                    self._quoted_key_state = 1
+                else:
+                    self._quoted_key_state = 0
             elif self._quoted_key_state in (2, 6):
                 if byte in _WHITESPACE_BYTES:
+                    continue
+                elif byte == ord(")") and self._quoted_key_state == 2:
+                    self._quoted_key_parenthesis_depth = 1
+                    self._quoted_key_state = 17
                     continue
                 elif byte == ord(",") and self._quoted_key_state == 2:
                     # Setter calls may pass the credential name and value as

@@ -165,6 +165,18 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php parse_str('pass' . " + b" " * 600 + b"'word=fixture-value', $cfg);",
     b"<?php json_decode('{\"pass' . " + b" " * 600 + b'\'word":"fixture-value"}\');',
     b"<?php " + b" " * 600 + b"$container->setParameter('database_password', 'fixture');",
+    b"<?php parse_str('pa%73sword=fixture-value', $cfg);",
+    b"<?php $cfg = [hex2bin('70617373776f7264') => 'fixture-value'];",
+    b"<?php $container->setParameter(('database_password'), 'fixture');",
+    b"<?php $container->setParameter('database_' . 'password'," + b" " * 600 + b"'fixture');",
+    b"<?php $container->setParameter(value: 'fixture', name: 'database_password');",
+    b"<?php parse_str(hex2bin('70617373776f72643d66697874757265'), $cfg);",
+    b"<?php parse_str(urldecode('pa%73sword=fixture-value'), $cfg);",
+    b"<?php parse_str(str_rot13('cnffjbeq=svkgher'), $cfg);",
+    b"<?php json_decode(base64_decode('eyJwYXNzd29yZCI6ImZpeHR1cmUifQ=='), true);",
+    b"<?php json_decode(hex2bin('7b2270617373776f7264223a2266697874757265227d'), true);",
+    b'<?php unserialize(\'a:1:{s:8:"password";s:7:"fixture";}\');',
+    b"<config><password>fixture-value</password></config>",
 )
 
 
