@@ -261,6 +261,9 @@ class _ComputedKeyAssignmentScanner:
         self._function_word = bytearray()
         self._function_word_overflow = False
         self._function_gap = False
+        self._foreach_target_name = bytearray()
+        self._destructure_variable = False
+        self._destructure_name = bytearray()
 
     def feed(self, chunk: bytes) -> bool:
         for byte in chunk:
@@ -286,6 +289,9 @@ class _ComputedKeyAssignmentScanner:
             self._callable_variable = False
             self._foreach_as_pending = False
             self._foreach_target_active = False
+            self._foreach_target_name.clear()
+            self._destructure_variable = False
+            self._destructure_name.clear()
             self._lex_word.clear()
             self._function_word.clear()
             self._function_word_overflow = False
@@ -293,6 +299,8 @@ class _ComputedKeyAssignmentScanner:
         self._opening = opening_allowed and byte == ord("<")
         if self._in_php is False:
             return False
+        if self._observe_foreach_target_name(byte):
+            return True
         closing_allowed = self._quote is None and self._comment != 3
         if closing_allowed and self._closing and byte == ord(">"):
             self._in_php = False
@@ -304,6 +312,9 @@ class _ComputedKeyAssignmentScanner:
             self._callable_variable = False
             self._foreach_as_pending = False
             self._foreach_target_active = False
+            self._foreach_target_name.clear()
+            self._destructure_variable = False
+            self._destructure_name.clear()
             self._lex_word.clear()
             self._function_word.clear()
             self._function_word_overflow = False
@@ -391,6 +402,22 @@ class _ComputedKeyAssignmentScanner:
     def _advance_php_token_context(self, byte: int) -> bool:
         """Track foreach targets and reject opaque dynamic code execution."""
 
+        # Destructuring writes can target a secret-named variable without an
+        # ordinary assignment token (for example, ``[$password] = $values``).
+        # Retain only a bounded identifier tail while a destructuring target is
+        # open, then carry its classification to the closing delimiter.
+        if self._destructures:
+            if byte == ord("$"):
+                self._finish_destructure_variable()
+                self._destructure_variable = True
+                self._destructure_name.clear()
+            elif self._destructure_variable and byte in _PHP_PROPERTY_BYTES:
+                normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                self._destructure_name.append(normalized)
+                del self._destructure_name[:-_DEFINE_SECRET_TAIL_BYTES]
+            else:
+                self._finish_destructure_variable()
+
         if byte in _PHP_PROPERTY_BYTES or byte >= 128:
             if self._function_gap:
                 self._function_word.clear()
@@ -417,6 +444,7 @@ class _ComputedKeyAssignmentScanner:
         elif byte == ord("$"):
             if self._foreach_as_pending or self._lex_word == b"as":
                 self._foreach_target_active = True
+                self._foreach_target_name.clear()
             self._foreach_as_pending = False
             self._lex_word.clear()
             self._function_word.clear()
@@ -429,6 +457,7 @@ class _ComputedKeyAssignmentScanner:
             self._function_gap = bool(self._function_word)
         elif byte == ord("[") and self._foreach_as_pending:
             self._foreach_target_active = True
+            self._foreach_target_name.clear()
             self._foreach_as_pending = False
             self._lex_word.clear()
             self._function_word.clear()
@@ -436,6 +465,7 @@ class _ComputedKeyAssignmentScanner:
             self._function_gap = False
         elif byte == ord("(") and self._foreach_as_pending and self._lex_word == b"list":
             self._foreach_target_active = True
+            self._foreach_target_name.clear()
             self._foreach_as_pending = False
             self._lex_word.clear()
             self._function_word.clear()
@@ -462,6 +492,20 @@ class _ComputedKeyAssignmentScanner:
             self._function_gap = False
         return False
 
+    def _observe_foreach_target_name(self, byte: int) -> bool:
+        """Classify credential-like names anywhere in a foreach write target."""
+
+        if not self._foreach_target_active:
+            return False
+        if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+            normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+            self._foreach_target_name.append(normalized)
+            del self._foreach_target_name[:-_DEFINE_SECRET_TAIL_BYTES]
+            return bool(_SECRET_KEY_FRAGMENT_PATTERN.search(self._foreach_target_name))
+        if byte not in (ord("$"), ord("{"), ord("}")):
+            self._foreach_target_name.clear()
+        return False
+
     def _begin_key(self, close: int) -> None:
         self._state = "key"
         self._stack = bytearray((close,))
@@ -470,6 +514,14 @@ class _ComputedKeyAssignmentScanner:
         self._define_name.clear()
         self._define_secret = False
         self._callable_variable = False
+
+    def _finish_destructure_variable(self) -> None:
+        if self._destructure_variable and self._destructures:
+            if _SECRET_KEY_FRAGMENT_PATTERN.search(self._destructure_name):
+                close, _ = self._destructures[-1]
+                self._destructures[-1] = (close, True)
+        self._destructure_variable = False
+        self._destructure_name.clear()
 
     def _advance(self, byte: int) -> bool:
         if self._state == "key":
@@ -482,7 +534,9 @@ class _ComputedKeyAssignmentScanner:
                 self._key_define = False
             elif byte in (ord("'"), ord('"'), ord("`")):
                 self._quote = byte
-                self._literal = "quoted" if self._literal == "start" else "unknown"
+                self._literal = (
+                    "quoted" if self._literal == "start" and byte != ord("`") else "unknown"
+                )
             elif byte in b"[({":
                 if len(self._stack) == 128:
                     return True
@@ -518,6 +572,11 @@ class _ComputedKeyAssignmentScanner:
                 self._unknown = False
                 self._begin_key(ord(")"))
                 self._key_define = True
+            elif byte == ord("(") and self._returned:
+                # Parenthesized and returned callables can invoke define (or
+                # another writer) without an identifier for the call scanner
+                # to recognize. Reject immediate invocation conservatively.
+                return True
             elif (byte == ord("[") and not self._returned) or (
                 byte == ord("(") and self._search_word.lower() == b"list"
             ):
@@ -692,6 +751,13 @@ class _SecretContentScanner:
         self._quoted_key_comment_star = False
         self._quoted_key_line_context = False
         self._quoted_key_previous_slash = False
+        self._quoted_key_concat_stack = bytearray()
+        self._quoted_key_concat_quote: int | None = None
+        self._quoted_key_concat_escape = False
+        self._quoted_key_concat_equal = False
+        self._quoted_key_concat_token = bytearray()
+        self._quoted_key_concat_secret = False
+        self._quoted_key_concat_unknown = False
 
     def feed(self, chunk: bytes) -> bool:
         """Consume one bounded chunk and report whether it contains a secret."""
@@ -1021,6 +1087,69 @@ class _SecretContentScanner:
                 else:
                     self._quoted_key_comment_star = byte == ord("*")
                 continue
+            if self._quoted_key_state == 12:
+                if self._quoted_key_concat_quote is not None:
+                    if self._quoted_key_concat_escape:
+                        self._quoted_key_concat_escape = False
+                    elif byte == ord("\\"):
+                        self._quoted_key_concat_unknown = True
+                        self._quoted_key_concat_escape = True
+                    elif byte == self._quoted_key_concat_quote:
+                        self._quoted_key_concat_quote = None
+                    elif byte == ord("$") and self._quoted_key_concat_quote == ord('"'):
+                        self._quoted_key_concat_unknown = True
+                    else:
+                        normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                        self._quoted_key_concat_token.append(normalized)
+                        del self._quoted_key_concat_token[:-_DEFINE_SECRET_TAIL_BYTES]
+                        self._quoted_key_concat_secret |= bool(
+                            _SECRET_KEY_FRAGMENT_PATTERN.search(self._quoted_key_concat_token)
+                        )
+                    continue
+                if self._quoted_key_concat_equal:
+                    self._quoted_key_concat_equal = False
+                    if byte == ord(">"):
+                        if self._quoted_key_concat_secret or self._quoted_key_concat_unknown:
+                            return True
+                        self._quoted_key_state = 0
+                        continue
+                if byte in (ord("'"), ord('"'), ord("`")):
+                    self._quoted_key_concat_quote = byte
+                    self._quoted_key_concat_unknown |= byte == ord("`")
+                    continue
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord("/"):
+                    self._quoted_key_comment = 1
+                    continue
+                if byte == ord("#"):
+                    # Hash comments and PHP attributes share a prefix; refuse
+                    # this already-sensitive computed key expression rather
+                    # than let either spelling hide its terminating arrow.
+                    return True
+                if byte in (ord("("), ord("["), ord("{")):
+                    if len(self._quoted_key_concat_stack) == 128:
+                        return True
+                    self._quoted_key_concat_unknown |= byte != ord("(")
+                    self._quoted_key_concat_stack.append(
+                        {ord("("): ord(")"), ord("["): ord("]"), ord("{"): ord("}")}[byte]
+                    )
+                    continue
+                if byte in (ord(")"), ord("]"), ord("}")):
+                    if self._quoted_key_concat_stack:
+                        if byte == self._quoted_key_concat_stack[-1]:
+                            self._quoted_key_concat_stack.pop()
+                        continue
+                    self._quoted_key_state = 0
+                    continue
+                if not self._quoted_key_concat_stack and byte in b",;":
+                    self._quoted_key_state = 0
+                    continue
+                if byte == ord("=") and not self._quoted_key_concat_stack:
+                    self._quoted_key_concat_equal = True
+                elif byte not in b".+0123456789" and byte not in _WHITESPACE_BYTES:
+                    self._quoted_key_concat_unknown = True
+                continue
             if self._quoted_key_state == 0:
                 if byte in (ord("'"), ord('"')):
                     self._quoted_key_quote = byte
@@ -1040,7 +1169,7 @@ class _SecretContentScanner:
                     ):
                         self._quoted_key_state = 2
                     elif byte == self._quoted_key_quote:
-                        self._quoted_key_state = 0
+                        self._quoted_key_state = 14
                     else:
                         # Quoted examples inside comments must not conceal a
                         # second key quoting convention.
@@ -1054,8 +1183,51 @@ class _SecretContentScanner:
                     # text. A rolling tail and sticky classification prevent
                     # punctuation and long compound keys from hiding secrets.
                     self._append_quoted_key_token(bytes((byte,)))
+            elif self._quoted_key_state == 14:
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord("."):
+                    self._quoted_key_concat_stack.clear()
+                    self._quoted_key_concat_quote = None
+                    self._quoted_key_concat_escape = False
+                    self._quoted_key_concat_equal = False
+                    self._quoted_key_concat_token = self._quoted_key_token.copy()
+                    self._quoted_key_concat_secret = self._quoted_key_token_secret or bool(
+                        _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(self._quoted_key_token)
+                    )
+                    self._quoted_key_concat_unknown = False
+                    self._quoted_key_state = 12
+                elif byte == ord("/"):
+                    self._quoted_key_comment = 1
+                elif byte == ord("#"):
+                    self._quoted_key_comment = 2
+                elif byte in (ord("'"), ord('"')):
+                    self._quoted_key_quote = byte
+                    self._quoted_key_token.clear()
+                    self._quoted_key_escape.clear()
+                    self._quoted_key_decoder.reset()
+                    self._quoted_key_token_secret = False
+                    self._quoted_key_state = 1
+                else:
+                    self._quoted_key_state = 0
             elif self._quoted_key_state in (2, 6):
                 if byte in _WHITESPACE_BYTES:
+                    continue
+                elif byte == ord(".") and self._quoted_key_state == 2:
+                    # A credential fragment can be assembled from adjacent
+                    # PHP string literals (for example, "pass" . "word").
+                    # Keep a bounded expression context until its array-key
+                    # arrow; values and unrelated expressions reset safely.
+                    self._quoted_key_concat_stack.clear()
+                    self._quoted_key_concat_quote = None
+                    self._quoted_key_concat_escape = False
+                    self._quoted_key_concat_equal = False
+                    self._quoted_key_concat_token = self._quoted_key_token.copy()
+                    self._quoted_key_concat_secret = self._quoted_key_token_secret or bool(
+                        _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(self._quoted_key_token)
+                    )
+                    self._quoted_key_concat_unknown = False
+                    self._quoted_key_state = 12
                     continue
                 if byte in (ord("]"), ord("}")):
                     # Retain array keys, braced properties and variable-variable

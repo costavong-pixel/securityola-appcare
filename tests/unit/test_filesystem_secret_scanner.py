@@ -124,6 +124,20 @@ _PHP_COMPUTED_DEFINE_REPROS = (
     b"<?php \\define(($cfg[$key]), 'fixture-value');",
     b"<?php $f = 'define'; $f($key, 'fixture-value');",
 )
+_PHP_PARSER_BYPASS_REPROS = (
+    b"""<?php $config = ["pass" . "word" => "fixture-value"];""",
+    b"""<?php $config = ["pa" . "ssword" => "fixture-value"];""",
+    b"""<?php $config = ["pa" . "ssw\\x6frd" => "fixture-value"];""",
+    b"""<?php $config = ["public" . $key => "fixture-value"];""",
+    b"<?php [$password] = ['fixture-value'];",
+    b"<?php list($password) = ['fixture-value'];",
+    b"<?php foreach (['fixture-value'] as $password) {}",
+    b"<?php foreach (['fixture-value'] as $cfg['password']) {}",
+    b"<?php foreach (['fixture-value'] as $object->password) {}",
+    b"<?php ('de'.'fine')('pass'.'word','fixture-value');",
+    b"<?php $a='\\\\define'; ($a)('pass'.'word','fixture-value');",
+    b"<?php $cfg[`printf password`] = 'fixture-value';",
+)
 
 
 @pytest.mark.parametrize(
@@ -135,6 +149,7 @@ _PHP_COMPUTED_DEFINE_REPROS = (
         *_PHP_COMPUTED_OPAQUE_CALL_REPROS,
         *_PHP_COMPUTED_DESTRUCTURE_REPROS,
         *_PHP_COMPUTED_DEFINE_REPROS,
+        *_PHP_PARSER_BYPASS_REPROS,
     ),
 )
 def test_computed_assignment_context_regressions_at_every_split(content: bytes) -> None:
@@ -142,6 +157,30 @@ def test_computed_assignment_context_regressions_at_every_split(content: bytes) 
         scanner = _SecretContentScanner()
         assert scanner.feed(content[:split]) or scanner.feed(content[split:])
     assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("content", _PHP_PARSER_BYPASS_REPROS)
+def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"""<?php $config = ["public" . "_name" => "fixture-value"];""",
+        b"""<?php $label = "pass" . "word";""",
+        b"""<?php $config = ["public" . "_name" => "fixture-value", "title" => "Public"];""",
+    ],
+)
+def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
 
 
 @pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
@@ -1156,6 +1195,7 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
         *_PHP_COMPUTED_TAG_REPROS,
         *_PHP_COMPUTED_DESTRUCTURE_REPROS,
         *_PHP_COMPUTED_DEFINE_REPROS,
+        *_PHP_PARSER_BYPASS_REPROS,
         *(b"<?php " + lvalue + b" = 'fixture-value';" for lvalue in _PHP_COMPUTED_LVALUES),
         *(
             _compound_payload(lvalue, operator)
@@ -1344,6 +1384,13 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
         _PHP_COMPUTED_DESTRUCTURE_REPROS[1],
         _PHP_COMPUTED_DEFINE_REPROS[0],
         _PHP_COMPUTED_DEFINE_REPROS[1],
+        _PHP_PARSER_BYPASS_REPROS[0],
+        _PHP_PARSER_BYPASS_REPROS[1],
+        _PHP_PARSER_BYPASS_REPROS[2],
+        _PHP_PARSER_BYPASS_REPROS[4],
+        _PHP_PARSER_BYPASS_REPROS[5],
+        _PHP_PARSER_BYPASS_REPROS[7],
+        _PHP_PARSER_BYPASS_REPROS[9],
     ),
 )
 def test_late_computed_context_assignments_release_no_stream_bytes(
