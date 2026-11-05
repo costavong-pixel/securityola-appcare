@@ -128,6 +128,39 @@ _PHP_COMPUTED_DEFINE_REPROS = (
     b"<?php \\define(($cfg[$key]), 'fixture-value');",
     b"<?php $f = 'define'; $f($key, 'fixture-value');",
 )
+_PHP_BASE64_CALLABLE_EXPRESSIONS = (
+    b"('base64_decode')",
+    b"['base64_decode'][0]",
+    b"array('base64_decode')[0]",
+)
+_PHP_BASE64_IGNORED_BYTES = (b"!", b"-", b"_", b"?", b" ")
+_PHP_BASE64_SYNTHETIC_CREDENTIALS = (
+    b"password=fixture-value",
+    b"https://fixture:example@host.invalid/path",
+    b"fixtureheader.fixturepayload.fixturesignature",
+    b"ghp_" + b"a" * 24,
+)
+
+
+def _php_base64_callable_repro(expression: bytes, ignored: bytes, value: bytes) -> bytes:
+    encoded = base64.b64encode(value)
+    body = encoded.rstrip(b"=")
+    padding = encoded[len(body) :]
+    noisy = ignored.join(body[index : index + 3] for index in range(0, len(body), 3))
+    return b"<?php " + expression + b"('" + noisy + padding + b"');"
+
+
+_PHP_BASE64_CALLABLE_SPLIT_REPROS = tuple(
+    _php_base64_callable_repro(expression, ignored, _PHP_BASE64_SYNTHETIC_CREDENTIALS[0])
+    for expression in _PHP_BASE64_CALLABLE_EXPRESSIONS
+    for ignored in _PHP_BASE64_IGNORED_BYTES
+)
+_PHP_BASE64_CALLABLE_REPROS = tuple(
+    _php_base64_callable_repro(expression, ignored, credential)
+    for expression in _PHP_BASE64_CALLABLE_EXPRESSIONS
+    for ignored in _PHP_BASE64_IGNORED_BYTES
+    for credential in _PHP_BASE64_SYNTHETIC_CREDENTIALS
+)
 _PHP_PARSER_RECENT_REPROS = (
     b"<?php $c->setParameter(value: ('fixture'), name : 'database_password');",
     b"<?php $c->setParameter(value: ('' . 'fixture'), name: 'database_password');",
@@ -160,10 +193,12 @@ _PHP_PARSER_RECENT_REPROS = (
     b"($callables['decode'])('cGFzc3!dvcmQ9Zml4dHVyZS12YWx1ZQ==');",
     b"<?php $c->setParameter(value: ('' . 123), name: 'database_password');",
     b"<?php $c->setParameter(value: ('' . chr(102)), name: 'database_password');",
+    *_PHP_BASE64_CALLABLE_REPROS,
     b"<?php $" + b"x" * 130 + b"='base64_decode'; $" + b"x" * 130 + b"('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b'{"p\\u0061ssword"' + b" " * 1024 + b':"fixture-value"}',
 )
 _PHP_PARSER_BYPASS_REPROS = (
+    *_PHP_BASE64_CALLABLE_SPLIT_REPROS,
     b'{"p\\u0061ssword":"fixture-value"}',
     b"""<?php $config = ["pass" . "word" => "fixture-value"];""",
     b"""<?php $config = ["pa" . "ssword" => "fixture-value"];""",
@@ -312,6 +347,14 @@ def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes)
         scanner = _SecretContentScanner()
         assert scanner.feed(content[:split]) or scanner.feed(content[split:])
     assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("content", _PHP_BASE64_CALLABLE_REPROS)
+@pytest.mark.parametrize("chunk_size", [1, 3, 17, 65536])
+def test_php_literal_callable_base64_noise_is_detected_across_chunks(
+    content: bytes, chunk_size: int
+) -> None:
+    assert _scan_in_chunks(content, chunk_size)
 
 
 @pytest.mark.parametrize(
