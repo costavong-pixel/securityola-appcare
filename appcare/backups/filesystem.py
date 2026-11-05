@@ -308,11 +308,21 @@ class _PhpBase64DecodeScanner:
         self._dynamic_slash_pending = False
         self._dynamic_wrapper_closes = 0
         self._literal_callable_quote: int | None = None
+        self._literal_callable_quote_role: str | None = None
         self._literal_callable_value = bytearray()
         self._literal_callable_escape = False
         self._literal_callable_overflow = False
         self._literal_callable_state = "search"
         self._literal_callable_closes = 0
+        self._literal_callable_array_depth = 0
+        self._literal_php_mode = False
+        self._literal_php_tag_tail = bytearray()
+        self._literal_php_comment = 0
+        self._literal_php_comment_star = False
+        self._literal_php_comment_slash_pending = False
+        self._literal_php_comment_hash_pending = False
+        self._literal_php_comment_question_pending = False
+        self._literal_php_close_question_pending = False
         self._alias_state = "search"
         self._alias_name = bytearray()
         self._alias_name_overflow = False
@@ -350,28 +360,38 @@ class _PhpBase64DecodeScanner:
                 self._literal_callable_escape = True
             elif byte == self._literal_callable_quote:
                 quote = self._literal_callable_quote
-                decoded = (
-                    None
-                    if self._literal_callable_overflow
-                    else self._decode_php_alias_literal(bytes(self._literal_callable_value), quote)
-                )
+                role = self._literal_callable_quote_role
+                decoded = None
+                if role == "candidate" and not self._literal_callable_overflow:
+                    decoded = self._decode_php_alias_literal(
+                        bytes(self._literal_callable_value), quote
+                    )
                 self._literal_callable_quote = None
+                self._literal_callable_quote_role = None
                 self._literal_callable_value.clear()
                 self._literal_callable_escape = False
+                if self._literal_callable_overflow:
+                    return True, role == "candidate"
                 self._literal_callable_overflow = False
+                if role == "sibling":
+                    return False, False
                 if decoded is not None and decoded.replace(b"\\", b"").lower() == b"base64_decode":
                     self._literal_callable_state = "after_literal"
                     self._literal_callable_closes = 0
-                return False, True
-            if len(self._literal_callable_value) < 64:
+                return False, role == "candidate"
+            if len(self._literal_callable_value) < self._MAX_LITERAL_BYTES:
                 self._literal_callable_value.append(byte)
             else:
                 self._literal_callable_overflow = True
+            return False, self._literal_callable_quote_role == "candidate"
+
+        if self._phase == "search" and self._observe_php_comment(byte):
             return False, True
 
         if self._literal_callable_state == "search":
-            if self._phase == "search" and byte in (ord("'"), ord('"')):
+            if self._phase == "search" and self._literal_php_mode and byte in (ord("'"), ord('"')):
                 self._literal_callable_quote = byte
+                self._literal_callable_quote_role = "candidate"
                 self._literal_callable_value.clear()
                 self._literal_callable_escape = False
                 self._literal_callable_overflow = False
@@ -393,6 +413,10 @@ class _PhpBase64DecodeScanner:
                 self._phase = "after_name"
                 self._literal_callable_state = "search"
                 return False, False
+            if byte == ord(","):
+                self._literal_callable_state = "array_elements"
+                self._literal_callable_array_depth = 0
+                return False, False
             if byte in (ord("]"), ord(")")):
                 self._literal_callable_state = "after_close"
                 self._literal_callable_closes = 1
@@ -403,6 +427,30 @@ class _PhpBase64DecodeScanner:
                 self._literal_callable_state = "search"
                 return False, False
             self._literal_callable_state = "search"
+            return False, False
+
+        if self._literal_callable_state == "array_elements":
+            if byte in (ord("'"), ord('"')):
+                self._literal_callable_quote = byte
+                self._literal_callable_quote_role = "sibling"
+                self._literal_callable_value.clear()
+                self._literal_callable_escape = False
+                self._literal_callable_overflow = False
+                return False, False
+            if byte in (ord("["), ord("("), ord("{")):
+                self._literal_callable_array_depth += 1
+                if self._literal_callable_array_depth > 32:
+                    return True, False
+                return False, False
+            if byte in (ord("]"), ord(")"), ord("}")):
+                if self._literal_callable_array_depth:
+                    self._literal_callable_array_depth -= 1
+                    return False, False
+                if byte in (ord("]"), ord(")")):
+                    self._literal_callable_state = "after_close"
+                    self._literal_callable_closes = 1
+                    return False, False
+                return True, False
             return False, False
 
         if self._literal_callable_state == "after_close":
@@ -423,6 +471,81 @@ class _PhpBase64DecodeScanner:
             self._literal_callable_state = "search"
             self._literal_callable_closes = 0
         return False, False
+
+    def _observe_php_comment(self, byte: int) -> bool:
+        """Skip PHP comments before the literal-callable recognizer sees quotes."""
+
+        if self._literal_php_comment == 1:
+            if self._literal_php_comment_question_pending and byte == ord(">"):
+                self._literal_php_comment = 0
+                self._literal_php_mode = False
+                self._literal_php_comment_question_pending = False
+                return True
+            self._literal_php_comment_question_pending = byte == ord("?")
+            if byte in (ord("\r"), ord("\n")):
+                self._literal_php_comment = 0
+                self._literal_php_comment_question_pending = False
+            return True
+        if self._literal_php_comment == 2:
+            if self._literal_php_comment_question_pending and byte == ord(">"):
+                self._literal_php_comment = 0
+                self._literal_php_mode = False
+                self._literal_php_comment_question_pending = False
+                self._literal_php_comment_star = False
+                return True
+            self._literal_php_comment_question_pending = byte == ord("?")
+            if self._literal_php_comment_star and byte == ord("/"):
+                self._literal_php_comment = 0
+                self._literal_php_comment_star = False
+                return True
+            self._literal_php_comment_star = byte == ord("*")
+            return True
+
+        if not self._literal_php_mode:
+            self._literal_php_tag_tail.append(byte)
+            if len(self._literal_php_tag_tail) > 5:
+                del self._literal_php_tag_tail[0]
+            tag_tail = bytes(self._literal_php_tag_tail).lower()
+            if tag_tail.endswith((b"<?php", b"<?=")):
+                self._literal_php_mode = True
+                self._literal_php_tag_tail.clear()
+                self._literal_php_close_question_pending = False
+            return False
+
+        if self._literal_php_close_question_pending:
+            self._literal_php_close_question_pending = False
+            if byte == ord(">"):
+                self._literal_php_mode = False
+                self._literal_php_tag_tail.clear()
+                return False
+
+        if self._literal_php_comment_slash_pending:
+            self._literal_php_comment_slash_pending = False
+            if byte == ord("/"):
+                self._literal_php_comment = 1
+                self._literal_php_comment_question_pending = False
+                return True
+            if byte == ord("*"):
+                self._literal_php_comment = 2
+                self._literal_php_comment_star = False
+                self._literal_php_comment_question_pending = False
+                return True
+
+        if self._literal_php_comment_hash_pending:
+            self._literal_php_comment_hash_pending = False
+            if byte != ord("["):
+                if byte in (ord("\r"), ord("\n")):
+                    return False
+                self._literal_php_comment = 1
+                self._literal_php_comment_question_pending = byte == ord("?")
+                return True
+
+        if byte == ord("/"):
+            self._literal_php_comment_slash_pending = True
+        elif byte == ord("#"):
+            self._literal_php_comment_hash_pending = True
+        self._literal_php_close_question_pending = byte == ord("?")
+        return False
 
     def _observe_alias(self, byte: int) -> bool:
         if self._alias_tracking_overflow:
