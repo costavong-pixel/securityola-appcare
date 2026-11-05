@@ -171,7 +171,9 @@ class BackupTarget:
             raise BackupBoundaryError("backup environment is unsupported")
         _safe_source_reference(self.source_reference, field="source_reference")
         if self.target_reference is not None:
-            _safe_reference(self.target_reference, field="target_reference")
+            normalized_reference = _safe_reference(self.target_reference, field="target_reference")
+            if normalized_reference != self.target_reference:
+                raise BackupBoundaryError("target_reference is unsafe")
 
 
 @dataclass(frozen=True, slots=True)
