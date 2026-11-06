@@ -153,7 +153,11 @@ _PHP_DYNAMIC_CALLBACK_PATTERN: Final = re.compile(
 )
 _PHP_INDEX_PATTERN: Final = re.compile(rb"\[([^\[\]]*)\]")
 _PHP_LITERAL_INDEX_PATTERN: Final = re.compile(rb"\s*(?:" + _SIMPLE_LITERAL + rb"|[0-9]+)?\s*")
-_PHP_LITERAL_ITEM: Final = rb"(?:" + _SIMPLE_LITERAL + rb"|[0-9]+|true|false|null)"
+_PHP_LITERAL_ITEM: Final = (
+    rb"(?:"
+    + _SIMPLE_LITERAL
+    + rb"|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?|true|false|null)"
+)
 _PHP_LITERAL_ARRAY_PATTERN: Final = re.compile(
     rb"\s*"
     + _PHP_LITERAL_ITEM
@@ -165,6 +169,18 @@ _PHP_LITERAL_ARRAY_PATTERN: Final = re.compile(
     + _PHP_LITERAL_ITEM
     + rb")?)*\s*,?\s*",
     re.IGNORECASE,
+)
+_PHP_LITERAL_CLASSIC_ARRAY_PATTERN: Final = re.compile(
+    rb"\barray\s*\(\s*(?:" + _PHP_LITERAL_ARRAY_PATTERN.pattern + rb")?\s*\)", re.IGNORECASE
+)
+_PHP_QUOTED_LITERAL_PATTERN: Final = re.compile(
+    rb"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", re.DOTALL
+)
+_PHP_LITERAL_ARROW_KEY_PATTERN: Final = re.compile(
+    rb"(?:\[|,|\barray\s*\()\s*" + _PHP_LITERAL_ITEM + rb"\s*=>", re.IGNORECASE
+)
+_PHP_NAMED_CONFIG_KEY_PATTERN: Final = re.compile(
+    rb"\b(?:name|key)\s*:\s*(" + _SIMPLE_LITERAL + rb")\s*(?=[,)])", re.IGNORECASE
 )
 _PHP_WRITE_PATTERN: Final = re.compile(_WRITE_OPERATOR)
 _WHITESPACE_PATTERN: Final = re.compile(rb"\s+")
@@ -305,6 +321,7 @@ class _SecretContentScanner:
 
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
+        self._raw_decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
         self._raw_tail = b""
         self._tag_tail = b""
         self._statement = bytearray()
@@ -321,7 +338,14 @@ class _SecretContentScanner:
             return True
         for offset in range(0, len(chunk), _SCAN_BLOCK_BYTES):
             block = chunk[offset : offset + _SCAN_BLOCK_BYTES]
-            window = _WHITESPACE_PATTERN.sub(b" ", self._raw_tail + block)
+            # Decode incrementally so a split UTF-8 whitespace character cannot
+            # separate a pending name from its value. FEFF is ECMAScript space
+            # although Python's isspace() excludes it. Invalid bytes survive.
+            normalized = "".join(
+                " " if character.isspace() or character == "\ufeff" else character
+                for character in self._raw_decoder.decode(block)
+            ).encode("utf-8", "surrogateescape")
+            window = _WHITESPACE_PATTERN.sub(b" ", self._raw_tail + normalized)
             if (
                 self._credentials.feed(block)
                 or contains_credential_like(window.decode("utf-8", "replace"))
@@ -339,6 +363,9 @@ class _SecretContentScanner:
 
     def finish(self) -> bool:
         """Finalize before the caller can classify or release any file bytes."""
+        pending = self._raw_decoder.decode(b"", final=True).encode("utf-8", "surrogateescape")
+        if pending and _NAMED_VALUE_PATTERN.search(self._raw_tail + pending):
+            self._detected = True
         if self._php:
             self._detected |= bool(
                 self._quote or self._comment == "block" or self._slash or self._inspect_statement()
@@ -459,6 +486,33 @@ class _SecretContentScanner:
                 if target.group(1).count(b"[") != len(indices) or any(
                     not _PHP_LITERAL_INDEX_PATTERN.fullmatch(match.group(1)) for match in indices
                 ):
+                    return True
+        # Hide quoted data without changing offsets; metadata labels and
+        # array syntax inside an ordinary string are not PHP argument tokens.
+        syntax = _PHP_QUOTED_LITERAL_PATTERN.sub(lambda match: b" " * len(match.group()), statement)
+        literal_arrays = {
+            match.start() for match in _PHP_LITERAL_CLASSIC_ARRAY_PATTERN.finditer(statement)
+        }
+        if any(
+            match.start() not in literal_arrays
+            for match in re.finditer(rb"\barray\s*\(", syntax, re.IGNORECASE)
+        ):
+            return True
+        # Every array arrow must have a simple literal key, even without an
+        # outer assignment. Offsets are bounded by the statement cap; no
+        # delimiter stack or expression evaluation is needed.
+        arrows = {match.start() for match in re.finditer(rb"=>", syntax)}
+        for match in _PHP_LITERAL_ARROW_KEY_PATTERN.finditer(statement):
+            if syntax[match.start() : match.start() + 1].strip():
+                arrows.discard(match.end() - 2)
+        for match in re.finditer(rb"\bas\s+\$[a-z_][a-z0-9_]*\s*=>", syntax, re.IGNORECASE):
+            arrows.discard(match.end() - 2)
+        if arrows:
+            return True
+        if re.search(rb"\bvalue\s*:", syntax, re.IGNORECASE):
+            for marker in re.finditer(rb"\b(?:name|key)\s*:", syntax, re.IGNORECASE):
+                key = _PHP_NAMED_CONFIG_KEY_PATTERN.match(statement, marker.start())
+                if key is None or _SECRET_NAME_PATTERN.search(key.group(1)):
                     return True
         if _PHP_WRITE_PATTERN.search(statement):
             # Escapes/interpolation, destructuring, and computed array indices
