@@ -60,6 +60,16 @@ _SIMPLE_PHP_SECRETS = (
     b"<?php $password = '' ?? $value;",
 )
 _AMBIGUOUS_PHP = (
+    b"<?php $f=$_GET['fn']; $names=$_GET['names']; array_map($f,$names,array('fixture'));",
+    b"<?php $f=$_GET['fn']; array_map /* public */ ($f, array('fixture'));",
+    b"<?php $f=$_GET['fn']; array_map // public\n ($f, array('fixture'));",
+    b"<?php $cfg['pa' // public\n . 'ssword'] = 'fixture';",
+    b"<?php return array(chr(112) . 'assword' => 'fixture');",
+    b"<?php define(chr(68) . 'B_PASSWORD', 'fixture');",
+    (
+        b"<?php $keys = array(implode('', array(chr(68), chr(66)))); "
+        b"$values = array('fixture'); array_map($_GET['fn'], $keys, $values);"
+    ),
     b"<?php $cfg = ['pa'/**/.'ssword' => 'fixture'];",
     b"<?php $cfg['pa' . /* public */ 'ssword'] = 'fixture';",
     b"<?php $cfg['pa' . strtolower('SSWORD')] = 'fixture';",
@@ -138,13 +148,15 @@ _AMBIGUOUS_PHP = (
     b"<?php #[A] $cfg[$key] = 'fixture';",
     b"<?php $label = '" + b"a" * 4097 + b"';",
 )
-_SAFE_CONTROLS = (
+_SAFE_CONTROLS: tuple[bytes, ...] = (
     b"public content",
     # Syntax validity alone is outside this content classifier.
     b"<?php $label = 'unterminated",
     b"<?php /* unterminated",
     b"<?php \\App\\Utilities\\render_page('public');",
     b"const public_name /* ordinary */ = 'label';",
+    b"const items = [1, 2]; const total = 1 + 2; render('public');",
+    b"const nested = [[1], [2]]; const total = 1 + 2;",
     b"https://example.invalid/public",
     b"http://fixture:@host.invalid/",
     b"http://:example@host.invalid/",
@@ -212,10 +224,30 @@ _SAFE_CONTROLS = (
     b"<?php use function App\\{render_page, format_label};",
 )
 
+# These benign examples pass variables through calls. Without parsing they
+# remain deliberately excluded; the other original safe controls stay included.
+_AMBIGUOUS_SAFE_PHP = (
+    b"<?php foreach ($items as list($public, $count)) { echo $public; }",
+    b"<?php foreach (get_items() as $item) { render_page($item); }",
+    b"<?php foreach (get_items($as, render_page()) as $item) {}",
+    b"<?php foreach ($items as $item) { $as = render_page($item); }",
+    b"<?php foreach ($items as $key => list($public, $count)) { echo $public; }",
+    b"<?php list($public, $count) = ['label', 3];",
+    b"<?php array_map('trim', $items);",
+    b"<?php array_map(null, $items);",
+    b"<?php array_filter($items); array_filter($items, 'is_numeric');",
+    b"<?php array_walk($items, 'render_item'); array_walk_recursive($items, 'render_item');",
+    b"<?php array_reduce($items, 'combine_values');",
+    b"<?php usort($items, 'compare_values'); uasort($items, 'compare_values');",
+    b"<?php uksort($items, 'compare_values');",
+)
+_SAFE_CONTROLS = tuple(content for content in _SAFE_CONTROLS if content not in _AMBIGUOUS_SAFE_PHP)
+
 # These cases remain covered as deliberate omissions. Secret-named PHP is
 # excluded even for empty values/comparisons; computed brackets are ambiguous
 # without parsing read/write/binding contexts.
 _CONSERVATIVE_PHP = (
+    *_AMBIGUOUS_SAFE_PHP,
     b"<?php $password = ''; $token = \"\";",
     b"<?php $password == 'public'; $password !== 'public';",
     b"<?php if ($password === '') { echo 'public'; }",
@@ -223,6 +255,16 @@ _CONSERVATIVE_PHP = (
     b"<?php foreach ($items as [$public, $count]) { render_page($public); }",
     b"<?php foreach ($items as $key => [$public, $count]) { render_page($public); }",
     b"<?php foreach ($items[$index] as $key => $item) { echo $item; }",
+)
+
+_COMPUTED_OTHER = (
+    b"const cfg = { ['pass' + 'word']: 'fixture' };",
+    b"const cfg = { ['pass' /* public */ + 'word']: 'fixture' };",
+    b"// <?php\nconst cfg = { ['pass' + 'word']: 'fixture' };",
+    b"const cfg = { [String.fromCharCode(112,97,115,115,119,111,114,100)]: 'fixture' };",
+    b"// <?php\nconst cfg = { [String.fromCharCode(112)]: 'fixture' };",
+    b"const cfg = { [array('public')]: 'fixture' };",
+    b"const cfg = { public:1, [keys[index]]: 'fixture' };",
 )
 
 
@@ -235,7 +277,14 @@ def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
 
 
 @pytest.mark.parametrize(
-    "content", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP, *_CONSERVATIVE_PHP)
+    "content",
+    (
+        *_RAW_CREDENTIALS,
+        *_SIMPLE_PHP_SECRETS,
+        *_AMBIGUOUS_PHP,
+        *_CONSERVATIVE_PHP,
+        *_COMPUTED_OTHER,
+    ),
 )
 def test_secret_or_unsupported_source_excludes_at_chunk_boundaries(content: bytes) -> None:
     chunk_sizes = (1, 7, 257, 65536) if len(content) <= 300 else (4093,)
@@ -311,6 +360,17 @@ def test_php_tag_and_risk_survive_distant_orderings(risk: bytes, tag_first: bool
 
 def test_generic_comment_gap_cannot_escape_fixed_window() -> None:
     assert _scan_in_chunks(b"const password /*" + b" public " * 10000 + b"*/ = 'fixture';", 4093)
+
+
+def test_computed_key_risk_survives_long_comment_and_split_chunks() -> None:
+    for prefix in (b"const cfg = { ", b"const cfg = { public: 1, "):
+        payload = prefix + b"['pass' /*" + b" public " * 10000 + b"*/ + 'word']: 'fixture' };"
+        scanner = _SecretContentScanner()
+        detected = False
+        for offset in range(0, len(payload), 4093):
+            detected = scanner.feed(payload[offset : offset + 4093]) or detected
+            _assert_bounded_scanner_state(scanner)
+        assert detected or scanner.finish()
 
 
 @pytest.mark.parametrize(
@@ -688,7 +748,14 @@ def test_bounded_content_methods_preserve_legitimate_control(
 
 @pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
 @pytest.mark.parametrize(
-    "payload", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP, *_CONSERVATIVE_PHP)
+    "payload",
+    (
+        *_RAW_CREDENTIALS,
+        *_SIMPLE_PHP_SECRETS,
+        *_AMBIGUOUS_PHP,
+        *_CONSERVATIVE_PHP,
+        *_COMPUTED_OTHER,
+    ),
 )
 def test_exclusions_release_no_bytes_in_any_source_path(
     monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
