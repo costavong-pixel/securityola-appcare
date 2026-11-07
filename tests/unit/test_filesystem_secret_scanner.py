@@ -845,20 +845,7 @@ def test_exclusions_release_no_bytes_in_any_source_path(
     assert memory.closed
 
 
-@pytest.mark.parametrize("suffix", [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".JS"])
-@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
-@pytest.mark.parametrize(
-    "payload",
-    [
-        b"/x/['pass'+'word']='fixture';",
-        b"Reflect.set(config, 'pass'+'word', 'fixture');",
-        b"Object.assign(config, Object.fromEntries([['pass'+'word','fixture']]));",
-        b"Reflect.set(config, 'password', 'fixture');",
-        b"Object.assign(config, Object.fromEntries([['password','fixture']]));",
-        b"const public_message = 'hello';",
-    ],
-)
-def test_executable_javascript_and_typescript_are_metadata_only(
+def _assert_metadata_only_source(
     monkeypatch: pytest.MonkeyPatch, suffix: str, operation: str, payload: bytes
 ) -> None:
     source, target, entry, memory = _memory_source(
@@ -903,6 +890,98 @@ def test_executable_javascript_and_typescript_are_metadata_only(
         else:
             source.capture(target)
     assert memory.position == 0
+
+
+@pytest.mark.parametrize("suffix", [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".JS"])
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"/x/['pass'+'word']='fixture';",
+        b"Reflect.set(config, 'pass'+'word', 'fixture');",
+        b"Object.assign(config, Object.fromEntries([['pass'+'word','fixture']]));",
+        b"Reflect.set(config, 'password', 'fixture');",
+        b"Object.assign(config, Object.fromEntries([['password','fixture']]));",
+        b"const public_message = 'hello';",
+    ],
+)
+def test_executable_javascript_and_typescript_are_metadata_only(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, operation: str, payload: bytes
+) -> None:
+    _assert_metadata_only_source(monkeypatch, suffix, operation, payload)
+
+
+@pytest.mark.parametrize("suffix", [".html", ".php"])
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"<script>Reflect.set(config, 'pass'+'word', 'fixture');</script>",
+        b"<img onerror=\"Reflect.set(config,'pass'+'word','fixture')\">",
+        b"<p>public content</p>",
+    ],
+)
+def test_markup_and_php_are_metadata_only(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, operation: str, payload: bytes
+) -> None:
+    _assert_metadata_only_source(monkeypatch, suffix, operation, payload)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ".mts",
+        ".cts",
+        ".html",
+        ".htm",
+        ".shtml",
+        ".shtm",
+        ".xhtml",
+        ".xht",
+        ".mhtml",
+        ".mht",
+        ".svgz",
+        ".svg",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".mdx",
+        ".map",
+        ".php3",
+        ".php",
+        ".php4",
+        ".php5",
+        ".php6",
+        ".php7",
+        ".php8",
+        ".phtml",
+        ".pht",
+        ".phps",
+        ".phar",
+        ".inc",
+        ".tpl",
+        ".twig",
+        ".hbs",
+        ".handlebars",
+        ".mustache",
+        ".ejs",
+        ".pug",
+        ".jade",
+        ".njk",
+        ".erb",
+        ".liquid",
+        ".jsp",
+        ".asp",
+        ".aspx",
+        ".cshtml",
+        ".jinja",
+        ".jinja2",
+        ".j2",
+    ],
+)
+def test_additional_script_capable_paths_are_metadata_only(suffix: str) -> None:
+    assert filesystem._is_config_path("index" + suffix)
+    assert filesystem._is_config_path("index" + suffix.upper())
 
 
 @pytest.mark.parametrize(

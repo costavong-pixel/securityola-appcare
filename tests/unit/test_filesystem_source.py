@@ -124,7 +124,10 @@ def test_capture_is_deterministic_and_excludes_secret_contents(tmp_path: Path) -
     secret = next(item for item in first.entries if item.relative_path == ".env")
     assert secret.classification is FilesystemEntryClass.SECRET_EXCLUDED
     assert secret.sha256 is None
-    safe = next(item for item in first.entries if item.relative_path == "index.php")
+    markup = next(item for item in first.entries if item.relative_path == "index.php")
+    assert markup.classification is FilesystemEntryClass.CONFIG_METADATA_ONLY
+    assert markup.sha256 is None
+    safe = next(item for item in first.entries if item.relative_path == "assets/logo.txt")
     assert safe.classification is FilesystemEntryClass.SAFE_FILE
     assert safe.sha256 is not None
     directory = next(item for item in first.entries if item.relative_path == "assets")
