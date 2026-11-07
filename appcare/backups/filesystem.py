@@ -137,6 +137,15 @@ _COMPUTED_PROPERTY: Final = re.compile(
     rb"\[[^\]]{0,256}(?:\]\s*:|/\*|[^\]]{256}))",
     re.IGNORECASE,
 )
+# A dynamic member may later be written through any operator or after an
+# arbitrarily long comment. Exclude at the bracket rather than waiting for
+# that operator. Short, plain quoted member keys remain readable.
+_DYNAMIC_MEMBER: Final = re.compile(
+    rb"\[\s*(?:[a-z_$][a-z0-9_$]*\s*(?:\]|[.(+*/?&|=-])|"
+    rb"['\"][^'\"\\\]]{0,256}(?:\\|['\"]\s*(?:\+|/\*|//))|"
+    rb"[(`!~])",
+    re.IGNORECASE,
+)
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
 _SCAN_WINDOW_BYTES: Final = 1024
 _SCAN_BLOCK_BYTES: Final = 4096
@@ -299,7 +308,7 @@ class _SecretContentScanner:
             or _LONG_SECRET_NAME_PATTERN.search(window)
         )
         self._php |= b"<?" in window
-        self._detected |= bool(_COMPUTED_PROPERTY.search(window))
+        self._detected |= bool(_COMPUTED_PROPERTY.search(window) or _DYNAMIC_MEMBER.search(window))
         self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
         # Defer the rolling suffix until its bounded public-define exception
         # is complete. Mask only its keyword; unsafe values remain visible.
