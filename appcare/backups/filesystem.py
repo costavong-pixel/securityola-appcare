@@ -63,11 +63,19 @@ _MAX_TOTAL_BYTES: Final = 2 * 1024 * 1024 * 1024
 _MAX_CHUNK_BYTES: Final = 8 * 1024 * 1024
 _MAX_SYMLINK_BYTES: Final = 4096
 _SECRET_DIRECTORY_NAMES: Final = frozenset({".ssh", "secrets", "credentials"})
+# Executable JS/TS is metadata-only: computed keys and indirect writes cannot
+# be classified reliably by the bounded raw-content scanner.
 _CONFIG_SUFFIXES: Final = (
     ".cfg",
     ".conf",
     ".ini",
     ".json",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".tsx",
     ".properties",
     ".toml",
     ".xml",
