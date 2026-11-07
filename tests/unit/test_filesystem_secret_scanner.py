@@ -259,6 +259,9 @@ _CONSERVATIVE_PHP = (
 )
 
 _COMPUTED_OTHER = (
+    b"config[ // comment\n  key] = value;",
+    b"config[// comment\r\n 'pass' + 'word'] = 'fixture';",
+    b"config[123 // comment\n + key] = value;",
     b"config['pass'+'word']='fixture';",
     b"const k='pass'+'word'; config[k]='fixture';",
     b"config[lookup('public')]='fixture';",
@@ -383,6 +386,16 @@ def test_computed_key_risk_survives_long_comment_and_split_chunks() -> None:
 @pytest.mark.parametrize("prefix", [b"config['pass' /*", b"config[key /*", b"config['pass' + '"])
 def test_computed_member_long_gaps_are_excluded_with_bounded_state(prefix: bytes) -> None:
     payload = prefix + b" public " * 10000 + b"*/ + 'word'] = 'fixture';"
+    scanner = _SecretContentScanner()
+    detected = False
+    for offset in range(0, len(payload), 4093):
+        detected = scanner.feed(payload[offset : offset + 4093]) or detected
+        _assert_bounded_scanner_state(scanner)
+    assert detected or scanner.finish()
+
+
+def test_computed_member_long_line_comment_is_excluded_with_bounded_state() -> None:
+    payload = b"config[ //" + b" public " * 10000 + b"\n key] = 'fixture';"
     scanner = _SecretContentScanner()
     detected = False
     for offset in range(0, len(payload), 4093):
