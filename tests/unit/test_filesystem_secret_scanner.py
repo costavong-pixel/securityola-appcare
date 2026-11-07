@@ -156,6 +156,8 @@ _SAFE_CONTROLS: tuple[bytes, ...] = (
     b"<?php \\App\\Utilities\\render_page('public');",
     b"const public_name /* ordinary */ = 'label';",
     b"const items = [1, 2]; const total = 1 + 2; render('public');",
+    b"const item = items[0]; const items = [1,2];",
+    b"const item = items[0x10]; const ratio = 1 + 2;",
     b"const nested = [[1], [2]]; const total = 1 + 2;",
     b"config['public'] = 'label'; config[\"other\"] = 'label';",
     b"https://example.invalid/public",
@@ -259,6 +261,12 @@ _CONSERVATIVE_PHP = (
 )
 
 _COMPUTED_OTHER = (
+    "config[κ] = 'fixture';".encode(),
+    "config[kκ] = 'fixture';".encode(),
+    b"config[\\u006b] = 'fixture';",
+    b"config[0 + key] = 'fixture';",
+    b"config[0x10 - key] = 'fixture';",
+    b"config[0, key] = 'fixture';",
     b"config[ // comment\n  key] = value;",
     b"config[// comment\r\n 'pass' + 'word'] = 'fixture';",
     b"config[123 // comment\n + key] = value;",
