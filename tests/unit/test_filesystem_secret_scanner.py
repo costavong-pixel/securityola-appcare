@@ -32,6 +32,13 @@ _RAW_CREDENTIALS = (
     b"https://fixture:example@host.invalid/",
     b"Bearer " + b"a" * 20,
     b"password=fixture",
+    b'const password /* public */ = "fixture";',
+    b'const password // public\n = "fixture";',
+    b'const password = /* public */ "fixture";',
+    b'const password/**/= "fixture";',
+    b'const password = // public\n "fixture";',
+    b'const database_url /* public */ = "fixture";',
+    "const password\ufeff/* public */\u00a0= 'fixture';".encode(),
     "const password\u00a0= 'fixture';".encode(),
     "const password\ufeff= 'fixture';".encode(),
     b'{"password":" fixture"}',
@@ -53,6 +60,20 @@ _SIMPLE_PHP_SECRETS = (
     b"<?php $password = '' ?? $value;",
 )
 _AMBIGUOUS_PHP = (
+    b"<?php $cfg = ['pa'/**/.'ssword' => 'fixture'];",
+    b"<?php $cfg['pa' . /* public */ 'ssword'] = 'fixture';",
+    b"<?php $cfg['pa' . strtolower('SSWORD')] = 'fixture';",
+    b"<?php $cfg[str_replace('-', '', 'pa-ssword')] = 'fixture';",
+    b"<?php $key = 'pa'; $key .= 'ssword'; $cfg[/* public */ $key] = 'fixture';",
+    b"<?php $key = 'pa'; $key .= 'ssword'; $cfg = ['public' => 'label', $key => 'fixture'];",
+    b"<?php define('PUBLIC_NAME', 'base64_decode'); ob_start(PUBLIC_NAME);",
+    (
+        b"<?php define('PUBLIC_NAME', 'define'); "
+        b"register_shutdown_function(PUBLIC_NAME, $name, $value);"
+    ),
+    b"<?php register_shutdown_function('define', 'DB_PASSWORD', 'fixture');",
+    b"<?php array_udiff(['DB_PASSWORD'], ['fixture'], 'define');",
+    b"<?php ob_start('base64_decode'); echo 'cGFzc3dvcmQ9Zml4dHVyZQ=='; ob_end_flush();",
     b"<?php $cfg[$key] = 'fixture';",
     b"<?php $cfg[$indices['public']] = 'fixture';",
     b"<?php $cfg = ['pass'.'word' => 'fixture'];",
@@ -115,12 +136,15 @@ _AMBIGUOUS_PHP = (
     b"<?php use function base64_decode as decode; decode($value);",
     b"<?php $x = <<<TXT\npublic\nTXT;",
     b"<?php #[A] $cfg[$key] = 'fixture';",
-    b"<?php $label = 'unterminated",
-    b"<?php /* unterminated",
-    b"<?php $label = '" + b"a" * (filesystem._PHP_STATEMENT_BYTES + 1) + b"';",
+    b"<?php $label = '" + b"a" * 4097 + b"';",
 )
 _SAFE_CONTROLS = (
     b"public content",
+    # Syntax validity alone is outside this content classifier.
+    b"<?php $label = 'unterminated",
+    b"<?php /* unterminated",
+    b"<?php \\App\\Utilities\\render_page('public');",
+    b"const public_name /* ordinary */ = 'label';",
     b"https://example.invalid/public",
     b"http://fixture:@host.invalid/",
     b"http://:example@host.invalid/",
@@ -133,9 +157,6 @@ _SAFE_CONTROLS = (
     b"password === 'public'",
     b"'token' => ''",
     b"<?php $public = 'label'; $count = 3;",
-    b"<?php $password = ''; $token = \"\";",
-    b"<?php $password == 'public'; $password !== 'public';",
-    b"<?php if ($password === '') { echo 'public'; }",
     b"<?php $cfg = ['public' => 'label'];",
     b"<?php $cfg = array('public' => 'label');",
     b"<?php return array('public' => 'label', 'count' => 3);",
@@ -154,7 +175,6 @@ _SAFE_CONTROLS = (
     b"<?php $cfg['public'] = 'label'; $cfg[123] = 'label';",
     b"<?php define('PUBLIC_NAME', 'label');",
     b"<?php define(strtolower('PUBLIC_NAME'), '');",
-    b"<?php echo $cfg[$key]; $cfg[$key] === $expected;",
     b"<?php // ordinary ' comment\n $public = 'label';",
     b"<?php /* ordinary ' <? ?> */ $public = 'label';",
     b"HTML ' <?php $public = 'label'; ?> http://example.invalid/ <?= 'public'; ?>",
@@ -170,8 +190,6 @@ _SAFE_CONTROLS = (
     b"<?php foreach (get_items() as $item) { echo $item; }",
     b"<?php foreach ($items as &$item) { echo $item; }",
     b"<?php foreach ($items as list($public, $count)) { echo $public; }",
-    b"<?php foreach ($items as [$public, $count]) { render_page($public); }",
-    b"<?php foreach ($items as $key => [$public, $count]) { render_page($public); }",
     b"<?php foreach (get_items() as $item) { render_page($item); }",
     b"<?php foreach (get_items($as, render_page()) as $item) {}",
     b"<?php foreach ($items as $item) { $as = render_page($item); }",
@@ -181,7 +199,6 @@ _SAFE_CONTROLS = (
     b"<?php foreach ($items as $key => list($public, $count)) { echo $public; }",
     b"<?php foreach (['as ) public'] as $item) { echo $item; }",
     b"<?php foreach ($items as $cfg['public(foo)']) {}",
-    b"<?php foreach ($items[$index] as $key => $item) { echo $item; }",
     b"<?php list($public, $count) = ['label', 3];",
     b"<?php array_map('trim', $items);",
     b"<?php array_map(null, $items);",
@@ -195,6 +212,19 @@ _SAFE_CONTROLS = (
     b"<?php use function App\\{render_page, format_label};",
 )
 
+# These cases remain covered as deliberate omissions. Secret-named PHP is
+# excluded even for empty values/comparisons; computed brackets are ambiguous
+# without parsing read/write/binding contexts.
+_CONSERVATIVE_PHP = (
+    b"<?php $password = ''; $token = \"\";",
+    b"<?php $password == 'public'; $password !== 'public';",
+    b"<?php if ($password === '') { echo 'public'; }",
+    b"<?php echo $cfg[$key]; $cfg[$key] === $expected;",
+    b"<?php foreach ($items as [$public, $count]) { render_page($public); }",
+    b"<?php foreach ($items as $key => [$public, $count]) { render_page($public); }",
+    b"<?php foreach ($items[$index] as $key => $item) { echo $item; }",
+)
+
 
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
     scanner = _SecretContentScanner()
@@ -204,7 +234,9 @@ def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
     return scanner.finish()
 
 
-@pytest.mark.parametrize("content", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP))
+@pytest.mark.parametrize(
+    "content", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP, *_CONSERVATIVE_PHP)
+)
 def test_secret_or_unsupported_source_excludes_at_chunk_boundaries(content: bytes) -> None:
     chunk_sizes = (1, 7, 257, 65536) if len(content) <= 300 else (4093,)
     for chunk_size in chunk_sizes:
@@ -264,6 +296,23 @@ def test_unbounded_raw_candidates_and_php_gaps_cannot_escape_overlap(content: by
     assert _scan_in_chunks(content, 4093)
 
 
+@pytest.mark.parametrize("risk", [b"DB_PASSWORD", b"'base64_decode'", b"define($key, 'fixture')"])
+@pytest.mark.parametrize("tag_first", [True, False])
+def test_php_tag_and_risk_survive_distant_orderings(risk: bytes, tag_first: bool) -> None:
+    gap = b" public " * 10000
+    payload = b"<?php " + gap + risk if tag_first else risk + gap + b"<?php"
+    scanner = _SecretContentScanner()
+    detected = False
+    for offset in range(0, len(payload), 4093):
+        detected = scanner.feed(payload[offset : offset + 4093]) or detected
+        _assert_bounded_scanner_state(scanner)
+    assert detected or scanner.finish()
+
+
+def test_generic_comment_gap_cannot_escape_fixed_window() -> None:
+    assert _scan_in_chunks(b"const password /*" + b" public " * 10000 + b"*/ = 'fixture';", 4093)
+
+
 @pytest.mark.parametrize(
     "gap",
     [
@@ -305,8 +354,10 @@ def test_secret_write_operators_exclude_nonempty_values(operator: bytes) -> None
 def _assert_bounded_scanner_state(scanner: _SecretContentScanner) -> None:
     assert len(scanner._raw_tail) <= filesystem._SCAN_WINDOW_BYTES
     assert len(scanner._raw_decoder.getstate()[0]) <= 3
-    assert len(scanner._tag_tail) <= 5
-    assert len(scanner._statement) <= filesystem._PHP_STATEMENT_BYTES
+    assert isinstance(scanner._php, bool)
+    assert isinstance(scanner._php_risk, bool)
+    assert isinstance(scanner._detected, bool)
+    assert len(scanner._credentials._decoder.getstate()[0]) <= 3
     assert len(scanner._credentials._prefix) <= 12
     assert len(scanner._credentials._url) <= 4
     assert len(scanner._credentials._tokens) <= 32
@@ -335,9 +386,9 @@ def test_pending_bearer_and_pem_states_remain_bounded() -> None:
         assert not scanner.finish()
 
 
-def test_finalization_excludes_unterminated_php_before_release() -> None:
+def test_finalization_checks_pending_php_risk_before_release() -> None:
     scanner = _SecretContentScanner()
-    assert not scanner.feed(b"<?php $public = 'unterminated")
+    assert not scanner.feed(b"<?php register_shutdown_function('define', $names);")
     assert scanner.finish()
     assert scanner.feed(b"public")
 
@@ -636,11 +687,13 @@ def test_bounded_content_methods_preserve_legitimate_control(
 
 
 @pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
-@pytest.mark.parametrize("payload", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP))
+@pytest.mark.parametrize(
+    "payload", (*_RAW_CREDENTIALS, *_SIMPLE_PHP_SECRETS, *_AMBIGUOUS_PHP, *_CONSERVATIVE_PHP)
+)
 def test_exclusions_release_no_bytes_in_any_source_path(
     monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
 ) -> None:
-    source, target, entry, memory = _memory_source(monkeypatch, payload)
+    source, target, entry, memory = _memory_source(monkeypatch, payload, relative_path="public.js")
     if operation == "capture":
         source.root = Path("/fixture")
         source._root_identity = (1, 1)
@@ -662,7 +715,14 @@ def test_exclusions_release_no_bytes_in_any_source_path(
     assert memory.closed
 
 
-@pytest.mark.parametrize("payload", (_SIMPLE_PHP_SECRETS[0], _AMBIGUOUS_PHP[0], _AMBIGUOUS_PHP[-2]))
+@pytest.mark.parametrize(
+    "payload",
+    (
+        _SIMPLE_PHP_SECRETS[0],
+        b"<?php $cfg[$key] = 'fixture';",
+        b"<?php ob_start('base64_decode');",
+    ),
+)
 def test_late_secret_or_ambiguous_source_is_checked_before_first_stream_byte(
     monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:

@@ -74,121 +74,57 @@ _CONFIG_SUFFIXES: Final = (
     ".yaml",
     ".yml",
 )
-# Shared vocabulary, with deliberately bounded local syntax recognition. These
-# patterns detect data; they do not establish that arbitrary PHP is secret-free.
+# Shared raw vocabulary; PHP is classified conservatively, never parsed.
 _SECRET_NAME: Final = rb"(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd)"
 _SECRET_NAME_PATTERN: Final = re.compile(_SECRET_NAME, re.IGNORECASE)
-_SIMPLE_LITERAL: Final = rb"(?:'[^'\\$]*'|\"[^\"\\$]*\")"
 _WRITE_OPERATOR: Final = rb"(?<![=!<>])(?:(?:\?\?|\*\*|<<|>>|[.+*/%&|^?-])?=(?![=>]))"
+_NAMED_PREFIX: Final = _SECRET_NAME + rb"[\"']?\s*(?:\]\s*)?"
 _NAMED_VALUE_PATTERN: Final = re.compile(
-    _SECRET_NAME
-    + rb"[\"']?\s*(?:\]\s*)?(?:"
+    _NAMED_PREFIX
+    + rb"(?:"
     + _WRITE_OPERATOR
     + rb"|:(?![/=])|=>)\s*(?:[\"'][^\"']|[^\s\"';,}\])/>&=])",
     re.IGNORECASE,
 )
+# A comment can separate a name/operator/value by arbitrarily many bytes.
+# Exclude at its opening marker instead of buffering or interpreting its body.
+_NAMED_COMMENT_PATTERN: Final = re.compile(
+    _NAMED_PREFIX + rb"(?:(?:" + _WRITE_OPERATOR + rb"|:(?![/=])|=>)\s*)?(?:/\*|//|\#)",
+    re.IGNORECASE,
+)
 _LONG_SECRET_NAME_PATTERN: Final = re.compile(_SECRET_NAME + rb"[a-z0-9_-]{256}", re.IGNORECASE)
-_PHP_SECRET_WRITE_PATTERN: Final = re.compile(
-    _SECRET_NAME + rb"[\"']?\s*(?:\]\s*)?" + _WRITE_OPERATOR + rb"\s*(.*)",
-    re.IGNORECASE | re.DOTALL,
-)
-_PHP_DEFINE_PATTERN: Final = re.compile(
-    rb"\bdefine\s*\(\s*("
-    + _SIMPLE_LITERAL
-    + rb")\s*,\s*("
-    + _SIMPLE_LITERAL
-    + rb")\s*(?:,\s*(?:true|false)\s*)?\)",
+# The only PHP exception is a short, complete public constant definition.
+# Shared secret identifiers are checked independently, including in its value.
+_PHP_PUBLIC_LITERAL: Final = rb"(?:'[^'\\$]{0,128}'|\"[^\"\\$]{0,128}\")"
+_PHP_PUBLIC_DEFINE_PATTERN: Final = re.compile(
+    rb"\bdefine\s*\(\s*(?:"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*,\s*"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*(?:,\s*(?:true|false)\s*)?"
+    + rb"|(?:strtolower|strtoupper)\s*\(\s*"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*\)\s*,\s*(?:''|\"\")\s*)\)",
     re.IGNORECASE,
 )
-_PHP_EMPTY_COMPUTED_DEFINE_PATTERN: Final = re.compile(
-    rb"\bdefine\s*\(\s*(?:strtolower|strtoupper)\s*\(\s*"
-    + _SIMPLE_LITERAL
-    + rb"\s*\)\s*,\s*(?:''|\"\")\s*\)",
+# Match dangerous names even as quoted callbacks or imports. There is no list
+# of callback consumers: register_shutdown_function/ob_start/etc. need no rules.
+_PHP_RISK_PATTERN: Final = re.compile(
+    rb"\b(?:define|eval|assert|base64_decode|hex2bin|rawurldecode|urldecode|"
+    rb"str_rot13|strrev|unserialize|parse_str|extract|call_user_func(?:_array)?|"
+    rb"forward_static_call(?:_array)?|create_function|fromcallable|"
+    rb"[a-z0-9_]*callback[a-z0-9_]*|reflection[a-z0-9_]*)\b"
+    rb"|\$\s*(?:\$|\{)|->\s*(?:\$|\{)|\$[a-z_][a-z0-9_]*\s*(?:\(|::)"
+    rb"|[\]\)]\s*\(|['\"]\s*\(|<<<|`|\#\["
+    rb"|['\"]\s*(?:\.|/\*)|\.=|\\(?:x[0-9a-f]|u\{|[0-7])"
+    rb"|\[\s*(?:\$|\(|/\*|[a-z_\\][a-z0-9_\\]*\s*\()"
+    rb"|\)\s*=>|\b(?:name|key)\s*:\s*\$"
+    rb"|[^\s]{256}",
     re.IGNORECASE,
 )
-_PHP_CALL_PATTERN: Final = re.compile(rb"\b([a-z_][a-z0-9_]*)\s*\(", re.IGNORECASE)
-_PHP_UNSAFE_CALLS: Final = frozenset(
-    {
-        b"define",
-        b"eval",
-        b"assert",
-        b"base64_decode",
-        b"hex2bin",
-        b"urldecode",
-        b"rawurldecode",
-        b"str_rot13",
-        b"strrev",
-        b"unserialize",
-        b"parse_str",
-        b"extract",
-        b"call_user_func",
-        b"call_user_func_array",
-        b"forward_static_call",
-        b"forward_static_call_array",
-        b"create_function",
-        b"fromcallable",
-        b"preg_replace_callback",
-        b"preg_replace_callback_array",
-    }
-)
-_PHP_DYNAMIC_PATTERN: Final = re.compile(
-    rb"(?:\$\s*(?:\$|\{)|->\s*(?:\$|\{)|\$[a-z_][a-z0-9_]*\s*\("
-    rb"|[\]\)]\s*\(|['\"]\s*\(|<<<|`"
-    rb"|\$[a-z_][a-z0-9_]*\s*::|\breflection[a-z_]*\s*::)",
-    re.IGNORECASE,
-)
-_PHP_COLLECTION_CALL: Final = rb"(?:array_(?:map|filter|walk(?:_recursive)?|reduce)|u[ak]?sort)"
-_PHP_BINDING_OR_CALLBACK_PATTERN: Final = re.compile(
-    rb"\b(?:foreach|list|" + _PHP_COLLECTION_CALL + rb")\s*\(", re.IGNORECASE
-)
-_PHP_UNSAFE_REFERENCE_PATTERN: Final = re.compile(
-    rb"\b(?:" + b"|".join(sorted(_PHP_UNSAFE_CALLS)) + rb"|reflection[a-z_]*)\b", re.IGNORECASE
-)
-_PHP_LITERAL_CALLBACK: Final = rb"(?:" + _SIMPLE_LITERAL + rb"|null)"
-_PHP_DYNAMIC_CALLBACK_PATTERN: Final = re.compile(
-    rb"\barray_map\s*\((?!\s*" + _PHP_LITERAL_CALLBACK + rb"\s*,)"
-    rb"|\b(?:array_(?:filter|walk(?:_recursive)?|reduce)|u[ak]?sort)\s*\([^,]*,"
-    rb"(?!\s*" + _PHP_LITERAL_CALLBACK + rb"\s*[,)])",
-    re.IGNORECASE,
-)
-_PHP_FOREACH_AS_BYTES: Final = rb"(?<![a-z0-9_$\\:>\x80-\xff])as\b(?!\s*:)"
-_PHP_FOREACH_TARGET_PATTERN: Final = re.compile(_PHP_FOREACH_AS_BYTES + rb"([^)]*)", re.IGNORECASE)
-_PHP_INDEX_PATTERN: Final = re.compile(rb"\[([^\[\]]*)\]")
-_PHP_LITERAL_INDEX_PATTERN: Final = re.compile(rb"\s*(?:" + _SIMPLE_LITERAL + rb"|[0-9]+)?\s*")
-_PHP_LITERAL_ITEM: Final = (
-    rb"(?:"
-    + _SIMPLE_LITERAL
-    + rb"|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?|true|false|null)"
-)
-_PHP_LITERAL_ARRAY_PATTERN: Final = re.compile(
-    rb"\s*"
-    + _PHP_LITERAL_ITEM
-    + rb"(?:\s*=>\s*"
-    + _PHP_LITERAL_ITEM
-    + rb")?(?:\s*,\s*"
-    + _PHP_LITERAL_ITEM
-    + rb"(?:\s*=>\s*"
-    + _PHP_LITERAL_ITEM
-    + rb")?)*\s*,?\s*",
-    re.IGNORECASE,
-)
-_PHP_LITERAL_CLASSIC_ARRAY_PATTERN: Final = re.compile(
-    rb"\barray\s*\(\s*(?:" + _PHP_LITERAL_ARRAY_PATTERN.pattern + rb")?\s*\)", re.IGNORECASE
-)
-_PHP_QUOTED_LITERAL_PATTERN: Final = re.compile(
-    rb"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", re.DOTALL
-)
-_PHP_LITERAL_ARROW_KEY_PATTERN: Final = re.compile(
-    rb"(?:\[|,|\barray\s*\()\s*" + _PHP_LITERAL_ITEM + rb"\s*=>", re.IGNORECASE
-)
-_PHP_NAMED_CONFIG_KEY_PATTERN: Final = re.compile(
-    rb"\b(?:name|key)\s*:\s*(" + _SIMPLE_LITERAL + rb")\s*(?=[,)])", re.IGNORECASE
-)
-_PHP_WRITE_PATTERN: Final = re.compile(_WRITE_OPERATOR)
 _WHITESPACE_PATTERN: Final = re.compile(rb"\s+")
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
 _SCAN_WINDOW_BYTES: Final = 1024
-_PHP_STATEMENT_BYTES: Final = 4096
 _SCAN_BLOCK_BYTES: Final = 4096
 
 
@@ -307,32 +243,20 @@ class _CredentialValueScanner:
 
 
 class _SecretContentScanner:
-    """A conservative hybrid detector with fixed storage and no PHP grammar.
+    """Fixed-window raw detection plus a conservative whole-file PHP policy.
 
-    Raw credentials are checked independently of source-language context. The
-    rolling window covers short shared patterns and named values; the small
-    credential automata retain only saturated counters for unbounded raw forms.
-    Whitespace is collapsed so a long gap cannot push a pending name out.
-
-    PHP supports simple literal writes/defines and ordinary read/control forms.
-    A four-mode lexer only separates strings/comments/statements. Statements
-    have a hard cap; computed writes, dynamic/decoder/secret-relevant calls,
-    escaped literals, and incomplete syntax exclude the file instead of being
-    interpreted. Conservative exclusion may omit harmless application source.
+    PHP tags and risk markers are sticky independent flags, in either order.
+    No statements, strings, comments, calls, arrays, or bindings are parsed.
+    Harmless malformed source is not a secret by itself. Public computed forms
+    can be omitted when they share an ambiguity marker with credential writes.
     """
 
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
         self._raw_decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
         self._raw_tail = b""
-        self._tag_tail = b""
-        self._statement = bytearray()
         self._php = False
-        self._quote = 0
-        self._escape = False
-        self._comment = ""
-        self._comment_last = 0
-        self._slash = False
+        self._php_risk = False
         self._detected = False
 
     def feed(self, chunk: bytes) -> bool:
@@ -340,225 +264,41 @@ class _SecretContentScanner:
             return True
         for offset in range(0, len(chunk), _SCAN_BLOCK_BYTES):
             block = chunk[offset : offset + _SCAN_BLOCK_BYTES]
-            # Decode incrementally so a split UTF-8 whitespace character cannot
-            # separate a pending name from its value. FEFF is ECMAScript space
-            # although Python's isspace() excludes it. Invalid bytes survive.
+            self._detected |= self._credentials.feed(block)
+            # Incremental decoding preserves split Unicode spaces, including
+            # ECMAScript FEFF. Collapsing gaps keeps pending raw names in view.
             normalized = "".join(
                 " " if character.isspace() or character == "\ufeff" else character
                 for character in self._raw_decoder.decode(block)
             ).encode("utf-8", "surrogateescape")
-            window = _WHITESPACE_PATTERN.sub(b" ", self._raw_tail + normalized)
-            if (
-                self._credentials.feed(block)
-                or contains_credential_like(window.decode("utf-8", "replace"))
-                or _NAMED_VALUE_PATTERN.search(window)
-                or _LONG_SECRET_NAME_PATTERN.search(window)
-            ):
-                self._detected = True
+            self._inspect_window(normalized)
+            if self._detected:
                 return True
-            self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
-            for byte in block:
-                if self._consume_php(byte):
-                    self._detected = True
-                    return True
         return False
+
+    def _inspect_window(self, content: bytes, *, final: bool = False) -> None:
+        window = _WHITESPACE_PATTERN.sub(b" ", self._raw_tail + content)
+        self._detected |= bool(
+            contains_credential_like(window.decode("utf-8", "replace"))
+            or _NAMED_VALUE_PATTERN.search(window)
+            or _NAMED_COMMENT_PATTERN.search(window)
+            or _LONG_SECRET_NAME_PATTERN.search(window)
+        )
+        self._php |= b"<?" in window
+        self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
+        # Defer the rolling suffix until its bounded public-define exception
+        # is complete. Mask only its keyword; unsafe values remain visible.
+        masked = _PHP_PUBLIC_DEFINE_PATTERN.sub(lambda m: b" " * 6 + m.group()[6:], window)
+        stable = len(window) if final else max(0, len(window) - _SCAN_WINDOW_BYTES)
+        self._php_risk |= any(m.start() < stable for m in _PHP_RISK_PATTERN.finditer(masked))
+        self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
+        self._detected |= self._php and self._php_risk
 
     def finish(self) -> bool:
-        """Finalize before the caller can classify or release any file bytes."""
+        """Flush all pending risk checks before any classification or release."""
         pending = self._raw_decoder.decode(b"", final=True).encode("utf-8", "surrogateescape")
-        if pending and _NAMED_VALUE_PATTERN.search(self._raw_tail + pending):
-            self._detected = True
-        if self._php:
-            self._detected |= bool(
-                self._quote or self._comment == "block" or self._slash or self._inspect_statement()
-            )
+        self._inspect_window(pending, final=True)
         return self._detected
-
-    def _append(self, byte: int) -> bool:
-        if byte in b" \t\r\n\f\v":
-            if not self._statement or self._statement[-1] == 32:
-                return False
-            byte = 32
-        if len(self._statement) == _PHP_STATEMENT_BYTES:
-            return True
-        self._statement.append(byte)
-        return False
-
-    def _consume_php(self, byte: int) -> bool:
-        self._tag_tail = (self._tag_tail + bytes((byte,)))[-5:]
-        if not self._php:
-            # Treat every short-open tag as PHP, even when server settings are
-            # unknown. This also covers ordinary and short-echo opening tags.
-            if self._tag_tail.endswith(b"<?"):
-                self._php = True
-                self._statement.clear()
-            return False
-        if self._comment:
-            if self._comment == "line":
-                # PHP closes a line comment at a close tag as well as newline.
-                if self._tag_tail.endswith(b"?>"):
-                    self._comment = ""
-                    self._php = False
-                    return self._inspect_statement()
-                if self._comment_last == 35 and byte == 91:
-                    return True  # Attributes are outside the supported subset.
-                if byte in b"\r\n":
-                    self._comment = ""
-            elif self._comment_last == 42 and byte == 47:
-                self._comment = ""
-            self._comment_last = byte
-            return False
-        if self._quote:
-            if self._append(byte):
-                return True
-            if self._escape:
-                self._escape = False
-            elif byte == 92:
-                self._escape = True
-            elif byte == self._quote:
-                self._quote = 0
-            return False
-        if self._slash:
-            self._slash = False
-            if byte in (42, 47):
-                self._comment = "block" if byte == 42 else "line"
-                self._comment_last = 0
-                return self._append(32)
-            if self._append(47):
-                return True
-        if byte == 47:
-            self._slash = True
-            return False
-        if byte == 35:
-            self._comment = "line"
-            self._comment_last = 35
-            return self._append(32)
-        if byte in (34, 39):
-            self._quote = byte
-        if byte == 59 or self._tag_tail.endswith(b"?>"):
-            if byte == 62:
-                self._php = False
-                if self._statement and self._statement[-1] == 63:
-                    self._statement.pop()
-            detected = self._inspect_statement()
-            self._statement.clear()
-            return detected
-        return self._append(byte)
-
-    def _inspect_statement(self) -> bool:
-        statement = bytes(self._statement).strip()
-        if not statement:
-            return False
-        if _NAMED_VALUE_PATTERN.search(statement):
-            return True
-        for match in _PHP_SECRET_WRITE_PATTERN.finditer(statement):
-            if match.group(1).strip() not in (b"''", b'""'):
-                return True
-        if _PHP_DYNAMIC_PATTERN.search(statement):
-            return True
-        # Remove only the two explicitly supported constant-writing forms.
-        # No aliases, argument reordering, decoding, or expression evaluation.
-        for match in _PHP_DEFINE_PATTERN.finditer(statement):
-            if _SECRET_NAME_PATTERN.search(match.group(1)) and len(match.group(2)) > 2:
-                return True
-        statement = _PHP_DEFINE_PATTERN.sub(b" ", statement)
-        statement = _PHP_EMPTY_COMPUTED_DEFINE_PATTERN.sub(b" ", statement)
-        if any(
-            match.group(1).lower() in _PHP_UNSAFE_CALLS
-            or match.group(1).lower().startswith(b"reflection")
-            or _SECRET_NAME_PATTERN.search(match.group(1))
-            for match in _PHP_CALL_PATTERN.finditer(statement)
-        ):
-            return True
-        # Imports and collection/binding forms are ordinary source unless
-        # their bounded statement carries a secret name or unsafe callable.
-        binding_or_callback = _PHP_BINDING_OR_CALLBACK_PATTERN.search(statement)
-        if (
-            binding_or_callback or re.search(rb"\buse\s+function\b", statement, re.IGNORECASE)
-        ) and (
-            _SECRET_NAME_PATTERN.search(statement)
-            or _PHP_UNSAFE_REFERENCE_PATTERN.search(statement)
-        ):
-            return True
-        if _PHP_DYNAMIC_CALLBACK_PATTERN.search(statement):
-            return True
-        # Hide quoted data without changing offsets; metadata labels and
-        # array syntax inside an ordinary string are not PHP argument tokens.
-        syntax = _PHP_QUOTED_LITERAL_PATTERN.sub(lambda match: b" " * len(match.group()), statement)
-        for header in re.finditer(rb"\bforeach\s*\(", syntax, re.IGNORECASE):
-            target = _PHP_FOREACH_TARGET_PATTERN.search(syntax, header.end())
-            if target is None:
-                return True
-            binding = target.group(1)
-            variables = rb"\$[a-z_][a-z0-9_]*(?:\s*,\s*\$[a-z_][a-z0-9_]*)*\s*,?\s*"
-            prefix = rb"\s*(?:\$[a-z_][a-z0-9_]*\s*=>\s*)?"
-            simple_list = re.fullmatch(
-                prefix + rb"list\s*\(\s*" + variables, binding, re.IGNORECASE
-            )
-            simple_short = re.fullmatch(
-                prefix + rb"\[\s*" + variables + rb"\]\s*", binding, re.IGNORECASE
-            )
-            if simple_list:
-                if not syntax[target.end() + 1 :].lstrip().startswith(b")"):
-                    return True
-                continue
-            if simple_short:
-                continue
-            # Calls, parenthesized expressions, and nested destructuring
-            # end this bounded capture before the actual write target.
-            if b"(" in binding:
-                return True
-            original = statement[target.start(1) : target.end(1)]
-            indices = list(_PHP_INDEX_PATTERN.finditer(original))
-            if original.count(b"[") != len(indices) or any(
-                not _PHP_LITERAL_INDEX_PATTERN.fullmatch(match.group(1)) for match in indices
-            ):
-                return True
-        literal_arrays = {
-            match.start() for match in _PHP_LITERAL_CLASSIC_ARRAY_PATTERN.finditer(statement)
-        }
-        if any(
-            match.start() not in literal_arrays
-            for match in re.finditer(rb"\barray\s*\(", syntax, re.IGNORECASE)
-        ):
-            return True
-        # Every array arrow must have a simple literal key, even without an
-        # outer assignment. Offsets are bounded by the statement cap; no
-        # delimiter stack or expression evaluation is needed.
-        arrows = {match.start() for match in re.finditer(rb"=>", syntax)}
-        for match in _PHP_LITERAL_ARROW_KEY_PATTERN.finditer(statement):
-            if syntax[match.start() : match.start() + 1].strip():
-                arrows.discard(match.end() - 2)
-        for match in re.finditer(
-            _PHP_FOREACH_AS_BYTES + rb"\s+\$[a-z_][a-z0-9_]*\s*=>", syntax, re.IGNORECASE
-        ):
-            arrows.discard(match.end() - 2)
-        if arrows:
-            return True
-        if re.search(rb"\bvalue\s*:", syntax, re.IGNORECASE):
-            for marker in re.finditer(rb"\b(?:name|key)\s*:", syntax, re.IGNORECASE):
-                key = _PHP_NAMED_CONFIG_KEY_PATTERN.match(statement, marker.start())
-                if key is None or _SECRET_NAME_PATTERN.search(key.group(1)):
-                    return True
-        if _PHP_WRITE_PATTERN.search(statement):
-            # Escapes/interpolation, destructuring, and computed array indices
-            # are not literal write targets. Bounded rejection replaces parsing.
-            if re.search(rb"['\"][^'\"]*\\", statement) or re.search(rb"[\x80-\xff]", statement):
-                return True
-            if re.search(rb"(?:^|[({=,])\s*\[.*\]\s*=(?![=>])", statement):
-                return True
-            indices = list(_PHP_INDEX_PATTERN.finditer(statement))
-            if statement.count(b"[") != statement.count(b"]") or len(indices) != statement.count(
-                b"["
-            ):
-                return True
-            for match in indices:
-                if not (
-                    _PHP_LITERAL_INDEX_PATTERN.fullmatch(match.group(1))
-                    or _PHP_LITERAL_ARRAY_PATTERN.fullmatch(match.group(1))
-                ):
-                    return True
-        return False
 
 
 @dataclass(frozen=True, slots=True)
