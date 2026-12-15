@@ -1092,12 +1092,10 @@ def test_vault_abandoned_stage_and_missing_atomic_primitive(
     assert sentinel.read_bytes() == b"synthetic active state"
 
 
-def _process_put(root: Path, artifact: BackupArtifact) -> str:
+def _process_put(root: Path, artifact: BackupArtifact, key: str = "fixture") -> str:
     vault = FilesystemImmutableVault(BackupFilesystemBoundary.for_test(root), _destination())
     try:
-        return (
-            "duplicate" if vault.put(artifact, idempotency_key="fixture").idempotent else "created"
-        )
+        return "duplicate" if vault.put(artifact, idempotency_key=key).idempotent else "created"
     except stores.DuplicateArtifactError:
         return "conflict"
 
@@ -1494,6 +1492,13 @@ def test_orphan_reservation_is_exact_retry_only(
     for conflict in (*conflicts, changed):
         with pytest.raises(stores.DuplicateArtifactError):
             reopened.put(conflict, idempotency_key="fixture")
+    # The original reservation owns this scope before a snapshot exists.
+    for conflict in (artifact, changed):
+        with pytest.raises(stores.DuplicateArtifactError):
+            reopened.put(conflict, idempotency_key="different-key")
+    # A different target and key are independent; the old key is still pinned.
+    other = _other_scope_artifact(artifact, "target_reference")
+    assert not reopened.put(other, idempotency_key="different-key").idempotent
     assert not reopened.put(artifact, idempotency_key="fixture").idempotent
     assert reopened.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
 
@@ -1522,7 +1527,9 @@ def test_key_reservation_corruption_is_not_replaced(tmp_path: Path, unsafe: str)
             os.link(outside, reservation)
     identity = reservation.lstat().st_ino
     with pytest.raises(VaultError):
-        FilesystemImmutableVault(boundary, _destination()).put(artifact, idempotency_key="fixture")
+        FilesystemImmutableVault(boundary, _destination()).put(
+            _other_scope_artifact(artifact, "backup_id"), idempotency_key="fixture"
+        )
     assert reservation.lstat().st_ino == identity
     assert not _snapshot_path(boundary).exists()
 
@@ -1540,3 +1547,186 @@ def test_key_collision_scan_exhaustion_is_fail_closed(
     with pytest.raises(VaultError, match="entry limit"):
         vault.put(_other_scope_artifact(artifact, "backup_id"), idempotency_key="other-key")
     assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize("orphan", [False, True])
+def test_scope_reservation_serializes_different_key_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orphan: bool
+) -> None:
+    root = tmp_path / "vault"
+    boundary = BackupFilesystemBoundary.for_test(root)
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    if orphan:
+        original = stores._rename_noreplace
+
+        def stop(source: int, name: str, destination: int, final: str) -> None:
+            if name == "snapshot":
+                # Model a process dying without context-manager cleanup.
+                os._exit(23)
+            original(source, name, destination, final)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stores, "_rename_noreplace", stop)
+            process = multiprocessing.get_context("fork").Process(
+                target=_process_put, args=(root, artifact)
+            )
+            process.start()
+            process.join(20)
+            assert process.exitcode == 23
+        assert not _snapshot_path(boundary).exists()
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        results = pool.starmap(
+            _process_put, [(root, artifact, "fixture"), (root, artifact, "different-key")]
+        )
+    assert sorted(results) == ["conflict", "created"]
+    assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize(
+    "point", ["tombstone", "marker", "artifact.sha256", "envelope.json", "rmdir"]
+)
+@pytest.mark.parametrize("crash", [False, True])
+def test_delete_interruption_is_scope_bound_and_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str, crash: bool
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    other = _other_scope_artifact(artifact, "target_reference")
+    vault.put(other, idempotency_key="other-key")
+    snapshot = _snapshot_path(boundary)
+    marker = _marker_path(boundary)
+    original_unlink, original_rmdir = os.unlink, os.rmdir
+    original_rename = stores._rename_noreplace
+    expired = NOW + timedelta(days=8)
+
+    def stop() -> None:
+        if crash:
+            os._exit(24)
+        raise OSError("synthetic delete interruption")
+
+    def unlink(path: str, *, dir_fd: int | None = None) -> None:
+        original_unlink(path, dir_fd=dir_fd)
+        if path == (marker.name if point == "marker" else point):
+            stop()
+
+    def rmdir(path: str, *, dir_fd: int | None = None) -> None:
+        original_rmdir(path, dir_fd=dir_fd)
+        if point == "rmdir" and path == artifact.manifest.backup_id:
+            stop()
+
+    def rename(source: int, name: str, destination: int, final: str) -> None:
+        original_rename(source, name, destination, final)
+        if point == "tombstone" and name == "deletion.json":
+            stop()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink)
+        patch.setattr(os, "rmdir", rmdir)
+        patch.setattr(stores, "_rename_noreplace", rename)
+        if crash:
+            process = multiprocessing.get_context("fork").Process(
+                target=vault.delete,
+                args=(artifact.manifest.backup_id,),
+                kwargs={**_VAULT_SCOPE, "now": expired},
+            )
+            process.start()
+            process.join(20)
+            assert process.exitcode == 24
+        else:
+            with pytest.raises(VaultError):
+                vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=expired)
+    assert marker.exists() is (point == "tombstone")
+    reopened = FilesystemImmutableVault(boundary, _destination())
+    with pytest.raises(VaultError):
+        reopened.get("backup-beta04-1", **_VAULT_SCOPE)
+    # A retry cannot bypass the original retention deadline or change scope.
+    with pytest.raises(RetentionLockedError):
+        reopened.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW)
+    for field in ("tenant_id", "application_id", "target_reference"):
+        with pytest.raises(VaultError):
+            reopened.delete("backup-beta04-1", **{**_VAULT_SCOPE, field: "foreign"}, now=expired)
+    assert (
+        reopened.get("backup-beta04-1", **{**_VAULT_SCOPE, "target_reference": "other-scope"})
+        == other
+    )
+    for _ in range(2):
+        reopened.delete("backup-beta04-1", **_VAULT_SCOPE, now=expired)
+    assert not snapshot.exists()
+    with pytest.raises(VaultError, match="deleted"):
+        reopened.put(artifact, idempotency_key="fixture")
+    assert (
+        reopened.get("backup-beta04-1", **{**_VAULT_SCOPE, "target_reference": "other-scope"})
+        == other
+    )
+
+
+@_LINUX_VAULT
+@pytest.mark.parametrize(
+    "unsafe", ["replacement", "extra-file", "wrong-scope", "malformed", "symlink", "hardlink"]
+)
+def test_delete_recovery_never_collects_unrelated_or_unsafe_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe: str
+) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+    snapshot, marker = _snapshot_path(boundary), _marker_path(boundary)
+    original = os.unlink
+
+    def stop(path: str, *, dir_fd: int | None = None) -> None:
+        original(path, dir_fd=dir_fd)
+        if path == marker.name:
+            raise OSError("synthetic interruption after marker removal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", stop)
+        with pytest.raises(VaultError):
+            vault.delete("backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8))
+    tombstone = marker.with_name(marker.name + ".deleted")
+    sentinel = tmp_path / "unrelated"
+    sentinel.write_bytes(b"public sentinel")
+    sentinel.chmod(0o600)
+    if unsafe == "replacement":
+        snapshot.rename(snapshot.with_name("held-original"))
+        snapshot.mkdir(mode=0o700)
+        (snapshot / "manifest.json").write_bytes(b"public sentinel")
+        (snapshot / "manifest.json").chmod(0o600)
+    elif unsafe == "extra-file":
+        (snapshot / "unrelated").write_bytes(b"public sentinel")
+    elif unsafe == "wrong-scope":
+        other = _other_scope_artifact(artifact, "target_reference")
+        vault.put(other, idempotency_key="other-key")
+        vault.delete(
+            "backup-beta04-1",
+            **{**_VAULT_SCOPE, "target_reference": "other-scope"},
+            now=NOW + timedelta(days=8),
+        )
+        other_marker = boundary.manifest_path(
+            "tenant-appcare-1",
+            "appcare-test-app",
+            "backup-beta04-1",
+            target_reference="other-scope",
+        )
+        tombstone.write_bytes(other_marker.with_name(other_marker.name + ".deleted").read_bytes())
+    elif unsafe == "malformed":
+        tombstone.write_bytes(b"{")
+    else:
+        candidate = snapshot / "envelope.json"
+        candidate.unlink()
+        if unsafe == "symlink":
+            candidate.symlink_to(sentinel)
+        else:
+            os.link(sentinel, candidate)
+    before = sorted(path.name for path in snapshot.iterdir())
+    with pytest.raises(VaultError):
+        FilesystemImmutableVault(boundary, _destination()).delete(
+            "backup-beta04-1", **_VAULT_SCOPE, now=NOW + timedelta(days=8)
+        )
+    assert sorted(path.name for path in snapshot.iterdir()) == before
+    assert sentinel.read_bytes() == b"public sentinel"

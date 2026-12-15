@@ -17,7 +17,155 @@ from appcare.backups.contracts import BackupTarget
 from appcare.backups.filesystem import _is_secret_path, _SecretContentScanner
 from appcare.revision import BaselineEntry
 from appcare.revision.mirror import _looks_secret
-from appcare.services.security import contains_credential_like
+from appcare.services.security import contains_credential_like, is_secret_key
+
+_SHARED_SECRET_NAMES = (
+    b"pass",
+    b"password",
+    b"passphrase",
+    b"secret",
+    b"token",
+    b"api_key",
+    b"api-key",
+    b"authorization",
+    b"cookie",
+    b"credential",
+    b"private_key",
+    b"private-key",
+    b"access_token",
+    b"access-token",
+    b"refresh_token",
+    b"refresh-token",
+    b"session_token",
+    b"session-token",
+    b"service_password",
+    b"service_authorization",
+    b"token_count",
+    b"access_token_count",
+    b"cookie_name",
+    b"credential_label",
+    b"password_hint",
+)
+_PHP_ASSIGNMENT_REPROS = (
+    b"<?php $password /* <? */ = 'fixture-value';",
+    b"<?php $password /* <?= */ = 'fixture-value';",
+    b"<?php $password // <?\n = 'fixture-value';",
+    b"<?php $password # <?=\n = 'fixture-value';",
+    b"<?php $cfg['password'] = 'fixture-value';",
+    b'<?php $cfg["token"] = "fixture-value";',
+    b"<?php $GLOBALS['DB_PASSWORD'] = 'fixture-value';",
+    b"<?php $cfg['password' /* <? */ ] /* <?= */ = 'fixture-value';",
+    b"<?php $cfg['service_password'] = 'fixture-value';",
+    b"<?php $cfg['password']['nested'] = 'fixture-value';",
+    b"<?php $GLOBALS['service_password']['nested']['leaf'] = 'fixture-value';",
+    b"<?php $cfg['password'][$indexes['public']] = 'fixture-value';",
+    b"<?php $cfg['password'][1/2] = 'fixture-value';",
+    b"<?php $cfg['service.password'] = 'fixture-value';",
+    b"<?php $cfg['password'][/* <? */ 'nested' /* ] */] = 'fixture-value';",
+)
+
+
+@pytest.mark.parametrize("name", _SHARED_SECRET_NAMES)
+@pytest.mark.parametrize("quoted", [False, True])
+def test_shared_secret_key_names_at_every_split(name: bytes, quoted: bool) -> None:
+    assert is_secret_key(name.decode())
+    content = (b'"' + name.upper() + b'"' if quoted else name) + b" = 'fixture-value';"
+    assert _looks_secret(content)
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("content", _PHP_ASSIGNMENT_REPROS)
+def test_php_pending_key_association_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<?php $cfg['password'] = '';",
+        b'<?php $cfg["token"] = "";',
+        b"<?php $GLOBALS['DB_PASSWORD'] = '';",
+        b"<?php $password /* <? */ = '';",
+        b"<?php $password // <?=\n = '';",
+        b"<?php $cfg['public_hint'] = 'public-label';",
+        b"<?php $cfg['public_name'] = 'public-label';",
+        b"<?php $cfg['item_count'] = 3;",
+        b"<?php $cfg['password']['nested'] = '';",
+        b"<?php $cfg['password'][$indexes['public']] = '';",
+        b"<?php $cfg['password']; $title = 'public-label';",
+        b"access_count = 3;",
+        b"public_label = 'public-label';",
+    ],
+)
+def test_pending_key_safe_near_misses_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+
+
+@pytest.mark.parametrize("name", [b"item_count", b"access_count", b"public_name", b"public_label"])
+def test_shared_name_union_keeps_nonsecret_identifiers_safe(name: bytes) -> None:
+    assert not is_secret_key(name.decode())
+    assert not _looks_secret(name + b" = 'public-label';")
+    assert not _looks_secret(b'"' + name + b'" : "public-label"')
+
+
+def test_pending_array_key_retains_bounded_state_through_long_comments() -> None:
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"<?php $cfg['password' /*")
+    for _ in range(1000):
+        assert not scanner.feed(b" <? <?= filler ")
+        assert len(scanner._assignment_token) <= 128
+        assert len(scanner._quoted_key_token) <= 128
+    assert not scanner.feed(b"*/ ] // <?=\n")
+    for _ in range(1000):
+        assert not scanner.feed(b" \t\n")
+    assert scanner.feed(b"= 'fixture-value';")
+
+
+@pytest.mark.parametrize("name", [b"x" * 300 + b"password", b"password" + b"x" * 300])
+@pytest.mark.parametrize("bracketed", [False, True])
+def test_shared_secret_compound_identifiers_are_not_truncated(name: bytes, bracketed: bool) -> None:
+    assert is_secret_key(name.decode())
+    content = (b"<?php $cfg['" + name + b"']" if bracketed else name) + b" = 'fixture-value';"
+    scanner = _SecretContentScanner()
+    for byte in content:
+        found = scanner.feed(bytes((byte,)))
+        assert len(scanner._assignment_token) <= 128
+        assert len(scanner._quoted_key_token) <= 128
+        if found:
+            break
+    assert found
+
+
+def test_long_nested_secret_index_retains_constant_state() -> None:
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"<?php $cfg['password']['")
+    for _ in range(1000):
+        assert not scanner.feed(b"public-index ")
+        assert len(scanner._assignment_token) <= 128
+        assert len(scanner._quoted_key_token) <= 128
+    assert scanner.feed(b"'] = 'fixture-value';")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["to\u212aen", "pa\u017f\u017fword", "credent\u0130al", "service.password", "service password"],
+)
+def test_quoted_key_classification_matches_shared_helper(name: str) -> None:
+    assert is_secret_key(name)
+    content = ("<?php $cfg['" + name + "'] = 'fixture-value';").encode()
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
 
 
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
@@ -220,7 +368,7 @@ def test_public_css_class_shared_helper_match_is_conservatively_excluded() -> No
 @pytest.mark.parametrize(
     "content",
     [
-        b"const secret_name = 'public-label';",
+        b"const public_name = 'public-label';",
         b"token" + b" " * 9000 + b"description",
         b"password = ''\npublic content",
         b"<?php $options = ['token' => /* public */ ''];",
@@ -579,6 +727,8 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
 @pytest.mark.parametrize(
     "payload",
     [
+        *_PHP_ASSIGNMENT_REPROS,
+        *(name + b" = 'fixture-value';" for name in _SHARED_SECRET_NAMES),
         b"Bearer ----bearer" + b"a" * 10,
         b"Bearer ....Bearer" + b"a" * 10,
         b"<?php $password = '' . 'fixture-value';",
