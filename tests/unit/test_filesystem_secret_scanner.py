@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import codecs
 import hashlib
 import os
 import stat
@@ -18,6 +20,8 @@ from appcare.backups.filesystem import _is_secret_path, _SecretContentScanner
 from appcare.revision import BaselineEntry
 from appcare.revision.mirror import _looks_secret
 from appcare.services.security import contains_credential_like, is_secret_key
+
+_LONG_STREAM_GAP_BYTES = filesystem._STREAM_VALIDATION_BYTES + 1
 
 _SHARED_SECRET_NAMES = (
     b"pass",
@@ -140,6 +144,20 @@ _PHP_PARSER_RECENT_REPROS = (
     b"$x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php $decode=\"base64\\x5fdecode\"; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php $decode=\"\\u{62}ase64\\u{5f}decode\"; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $name='decode'; $decode='base64_decode'; $$name('cG-Fz-c3-dv-cm-Q9-Zm-l4-dH-Vy-ZQ==');",
+    b"<?php $name='decode'; $decode='base64_decode'; "
+    b"${$name}('cG-Fz-c3-dv-cm-Q9-Zm-l4-dH-Vy-ZQ==');",
+    b"<?php $callables=['decode'=>'base64_decode']; "
+    b"$callables['decode']('cG-Fz-c3-dv-cm-Q9-Zm-l4-dH-Vy-ZQ==');",
+    b"<?php $callables=['decode'=>'base64_decode']; "
+    b"($callables['decode'])('cG-Fz-c3-dv-cm-Q9-Zm-l4-dH-Vy-ZQ==');",
+    b"<?php $name='decode'; $decode='base64_decode'; $$name('cGFzc3!dvcmQ9Zml4dHVyZS12YWx1ZQ==');",
+    b"<?php $name='decode'; $decode='base64_decode'; "
+    b"${$name}('cGFzc3!dvcmQ9Zml4dHVyZS12YWx1ZQ==');",
+    b"<?php $callables=['decode'=>'base64_decode']; "
+    b"$callables['decode']('cGFzc3!dvcmQ9Zml4dHVyZS12YWx1ZQ==');",
+    b"<?php $callables=['decode'=>'base64_decode']; "
+    b"($callables['decode'])('cGFzc3!dvcmQ9Zml4dHVyZS12YWx1ZQ==');",
     b"<?php $c->setParameter(value: ('' . 123), name: 'database_password');",
     b"<?php $c->setParameter(value: ('' . chr(102)), name: 'database_password');",
     b"<?php $" + b"x" * 130 + b"='base64_decode'; $" + b"x" * 130 + b"('cGFzc3dvcmQ-9Zml4dHVyZQ');",
@@ -244,6 +262,31 @@ _PHP_PARSER_BYPASS_REPROS = (
 )
 
 
+def _test_two_chunk_split_positions(content: bytes) -> range | tuple[int, ...]:
+    if len(content) <= 512:
+        return range(len(content) + 1)
+    positions = {0, len(content)}
+    for index, byte in enumerate(content):
+        if byte not in b" \t\r\n":
+            positions.add(index)
+            positions.add(index + 1)
+    return tuple(sorted(positions))
+
+
+def test_long_fixture_split_positions_scale_with_significant_bytes() -> None:
+    token = b"<?php $cfg['password'] = 'fixture-value';"
+    padding = b" " * 4096
+    content = token + padding + token
+    positions = _test_two_chunk_split_positions(content)
+    significant_bytes = sum(byte not in b" \t\r\n" for byte in content)
+
+    assert isinstance(positions, tuple)
+    assert len(positions) <= 2 * significant_bytes + 2
+    assert len(positions) < len(content) // 4
+    assert len(token) in positions
+    assert len(token) + len(padding) in positions
+
+
 @pytest.mark.parametrize(
     "content",
     (
@@ -257,7 +300,7 @@ _PHP_PARSER_BYPASS_REPROS = (
     ),
 )
 def test_computed_assignment_context_regressions_at_every_split(content: bytes) -> None:
-    for split in range(len(content) + 1):
+    for split in _test_two_chunk_split_positions(content):
         scanner = _SecretContentScanner()
         assert scanner.feed(content[:split]) or scanner.feed(content[split:])
     assert _scan_in_chunks(content, 1)
@@ -265,7 +308,7 @@ def test_computed_assignment_context_regressions_at_every_split(content: bytes) 
 
 @pytest.mark.parametrize("content", _PHP_PARSER_BYPASS_REPROS)
 def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes) -> None:
-    for split in range(len(content) + 1):
+    for split in _test_two_chunk_split_positions(content):
         scanner = _SecretContentScanner()
         assert scanner.feed(content[:split]) or scanner.feed(content[split:])
     assert _scan_in_chunks(content, 1)
@@ -306,6 +349,67 @@ def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> 
 def test_base64_decoding_uses_shared_credential_detector(encoded: bytes, decoded: str) -> None:
     assert contains_credential_like(decoded)
     assert _SecretContentScanner._contains_transformed_secret_value(encoded)
+
+
+@pytest.mark.parametrize("transform", ["unicode", "percent", "reverse", "rot13", "base64", "hex"])
+def test_transformed_standalone_credentials_use_shared_detector(transform: str) -> None:
+    credential = b"https://fixture:example@host.invalid/"
+    if transform == "unicode":
+        encoded = b"\\u0068" + credential[1:]
+    elif transform == "percent":
+        encoded = b"https%3A%2F%2Ffixture%3Aexample%40host.invalid%2F"
+    elif transform == "reverse":
+        encoded = credential[::-1]
+    elif transform == "rot13":
+        encoded = codecs.encode(credential.decode("ascii"), "rot_13").encode("ascii")
+    elif transform == "base64":
+        encoded = base64.b64encode(credential)
+    else:
+        encoded = credential.hex().encode("ascii")
+
+    assert contains_credential_like(credential.decode("ascii"))
+    assert _SecretContentScanner._contains_transformed_secret_value(encoded)
+    content = b"<?php echo '" + encoded + b"';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+
+
+@pytest.mark.parametrize("transform", ["reverse", "rot13"])
+@pytest.mark.parametrize(
+    "credential",
+    [
+        b"https://fixture:example@host.invalid/path",
+        b"Bearer fixture_bearer_value_123456789",
+        b"fixtureheader.fixturepayload.fixturesignature",
+        b"ghp_fixturetoken123456",
+        b"AKIA1234567890123456",
+        b"-----BEGIN RSA " + b"PRIVATE KEY-----",
+        b"database_password=fixture-value",
+    ],
+)
+def test_reverse_and_rot13_cover_shared_credential_vocabulary(
+    transform: str, credential: bytes
+) -> None:
+    if transform == "reverse":
+        encoded = credential[::-1]
+    else:
+        encoded = codecs.encode(credential.decode("ascii"), "rot_13").encode("ascii")
+
+    assert _SecretContentScanner._contains_transformed_secret_value(encoded)
+
+
+def test_large_plain_gap_skips_reverse_and_rot13_prefilter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = b"<?php $password" + b" " * _LONG_STREAM_GAP_BYTES
+
+    def unexpected_rot13_decode(*args: object, **kwargs: object) -> object:
+        pytest.fail("plain whitespace must bypass the reverse and ROT13 transform pass")
+
+    assert filesystem._TRANSFORMED_CREDENTIAL_SYNTAX_PATTERN.search(content) is None
+    monkeypatch.setattr(codecs, "decode", unexpected_rot13_decode)
+    assert not _SecretContentScanner._contains_transformed_secret_value(content, check_raw=False)
 
 
 @pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
@@ -398,18 +502,28 @@ def test_array_literal_does_not_hide_nested_computed_assignment() -> None:
     assert _scan_in_chunks(b"<?php $items = [$cfg[$key] = 'fixture-value'];", 1)
 
 
-@pytest.mark.parametrize("chunk_size", [1, 7, 257, 65536])
-def test_computed_key_long_expression_and_assignment_gaps_are_bounded(chunk_size: int) -> None:
+@pytest.mark.parametrize(
+    ("chunk_size", "long_gap"),
+    [(1, False), (7, False), (257, True), (65536, True)],
+)
+def test_computed_key_long_expression_and_assignment_gaps_are_bounded(
+    chunk_size: int, long_gap: bool
+) -> None:
+    gap_bytes = _LONG_STREAM_GAP_BYTES if long_gap else 4097
+    comment_repetitions = 5000 if long_gap else 16
     content = (
         b"<?php $cfg[strtolower('PASS"
-        + b" " * 70000
+        + b" " * gap_bytes
         + b"WORD')]"
         + b" /* "
-        + b" public ] <? " * 5000
+        + b" public ] <? " * comment_repetitions
         + b" */ "
-        + b" " * 70000
+        + b" " * gap_bytes
         + b"= 'fixture-value';"
     )
+    # Keep one-byte streaming adversarial while bounding test cost. The large
+    # (>64 KiB) gap and repeated comment bait remain covered with larger chunks.
+    assert (len(content) + chunk_size - 1) // chunk_size <= 10_000
     assert _scan_in_chunks(content, chunk_size)
     scanner = _SecretContentScanner()
     assert not scanner.feed(b"<?php $cfg[strtolower('")
@@ -913,19 +1027,31 @@ def test_provider_token_at_stream_validation_boundary() -> None:
 
 @pytest.mark.parametrize("chunk_size", [256, 64 * 1024])
 def test_php_tag_resets_html_quote_before_long_assignment(chunk_size: int) -> None:
-    content = b"Don't panic <?php $pass" + b"word" + b" " * 90_000 + b"= 'fixture-value';\n"
+    content = (
+        b"Don't panic <?php $pass"
+        + b"word"
+        + b" " * _LONG_STREAM_GAP_BYTES
+        + b"= 'fixture-value';\n"
+    )
     assert _scan_in_chunks(content, chunk_size)
 
 
 @pytest.mark.parametrize("chunk_size", [256, 64 * 1024])
 def test_short_echo_tag_resets_html_quote_before_long_assignment(chunk_size: int) -> None:
-    content = b"Don't panic <?= $pass" + b"word" + b" " * 90_000 + b"= 'fixture-value'; ?>"
+    content = (
+        b"Don't panic <?= $pass"
+        + b"word"
+        + b" " * _LONG_STREAM_GAP_BYTES
+        + b"= 'fixture-value'; ?>"
+    )
     assert _scan_in_chunks(content, chunk_size)
 
 
 @pytest.mark.parametrize("chunk_size", [256, 64 * 1024])
 def test_commented_quoted_key_with_long_assignment_gap(chunk_size: int) -> None:
-    content = b'<?php /* {"pass' + b'word"' + b" " * 90_000 + b': "\'fixture-value"} */'
+    content = (
+        b'<?php /* {"pass' + b'word"' + b" " * _LONG_STREAM_GAP_BYTES + b': "\'fixture-value"} */'
+    )
     assert _scan_in_chunks(content, chunk_size)
 
 
@@ -1378,15 +1504,24 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
         b'<?php /* "token" "pass' + b'word": "fixture-value" */',
         b"<?php // 'token' /*\n// {'pass" + b"word': 'fixture-value'}\n",
         pytest.param(
-            b"Don't panic <?php $pass" + b"word" + b" " * 90_000 + b"= 'fixture-value';\n",
+            b"Don't panic <?php $pass"
+            + b"word"
+            + b" " * _LONG_STREAM_GAP_BYTES
+            + b"= 'fixture-value';\n",
             id="html-php-long-gap",
         ),
         pytest.param(
-            b"Don't panic <?= $pass" + b"word" + b" " * 90_000 + b"= 'fixture-value'; ?>",
+            b"Don't panic <?= $pass"
+            + b"word"
+            + b" " * _LONG_STREAM_GAP_BYTES
+            + b"= 'fixture-value'; ?>",
             id="html-short-echo-long-gap",
         ),
         pytest.param(
-            b'<?php /* {"pass' + b'word"' + b" " * 90_000 + b': "\'fixture-value"} */',
+            b'<?php /* {"pass'
+            + b'word"'
+            + b" " * _LONG_STREAM_GAP_BYTES
+            + b': "\'fixture-value"} */',
             id="commented-quoted-long-gap",
         ),
     ],
