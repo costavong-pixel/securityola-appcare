@@ -307,6 +307,12 @@ class _PhpBase64DecodeScanner:
         self._dynamic_comment_star = False
         self._dynamic_slash_pending = False
         self._dynamic_wrapper_closes = 0
+        self._literal_callable_quote: int | None = None
+        self._literal_callable_value = bytearray()
+        self._literal_callable_escape = False
+        self._literal_callable_overflow = False
+        self._literal_callable_state = "search"
+        self._literal_callable_closes = 0
         self._alias_state = "search"
         self._alias_name = bytearray()
         self._alias_name_overflow = False
@@ -325,11 +331,98 @@ class _PhpBase64DecodeScanner:
         for byte in chunk:
             if self._observe_alias(byte):
                 return True
-            if self._observe_call(byte):
+            found, consumed = self._observe_literal_callable(byte)
+            if found:
+                return True
+            if not consumed and self._observe_call(byte):
                 return True
             self._previous_previous_byte = self._previous_byte
             self._previous_byte = byte
         return False
+
+    def _observe_literal_callable(self, byte: int) -> tuple[bool, bool]:
+        """Recognize bounded literal callables such as ``['base64_decode'][0]()``."""
+
+        if self._literal_callable_quote is not None:
+            if self._literal_callable_escape:
+                self._literal_callable_escape = False
+            elif byte == ord("\\"):
+                self._literal_callable_escape = True
+            elif byte == self._literal_callable_quote:
+                quote = self._literal_callable_quote
+                decoded = (
+                    None
+                    if self._literal_callable_overflow
+                    else self._decode_php_alias_literal(bytes(self._literal_callable_value), quote)
+                )
+                self._literal_callable_quote = None
+                self._literal_callable_value.clear()
+                self._literal_callable_escape = False
+                self._literal_callable_overflow = False
+                if decoded is not None and decoded.replace(b"\\", b"").lower() == b"base64_decode":
+                    self._literal_callable_state = "after_literal"
+                    self._literal_callable_closes = 0
+                return False, True
+            if len(self._literal_callable_value) < 64:
+                self._literal_callable_value.append(byte)
+            else:
+                self._literal_callable_overflow = True
+            return False, True
+
+        if self._literal_callable_state == "search":
+            if self._phase == "search" and byte in (ord("'"), ord('"')):
+                self._literal_callable_quote = byte
+                self._literal_callable_value.clear()
+                self._literal_callable_escape = False
+                self._literal_callable_overflow = False
+                return False, True
+            return False, False
+
+        slash_pending = self._dynamic_slash_pending
+        if self._dynamic_comment or self._dynamic_slash_pending or byte in (ord("/"), ord("#")):
+            if self._consume_dynamic_comment(byte):
+                return False, True
+            if slash_pending:
+                self._literal_callable_state = "search"
+                self._literal_callable_closes = 0
+
+        if byte in _WHITESPACE_BYTES:
+            return False, True
+        if self._literal_callable_state == "after_literal":
+            if byte == ord("("):
+                self._phase = "after_name"
+                self._literal_callable_state = "search"
+                return False, False
+            if byte in (ord("]"), ord(")")):
+                self._literal_callable_state = "after_close"
+                self._literal_callable_closes = 1
+                return False, True
+            if byte == ord("["):
+                self._phase = "after_callable_expression"
+                self._dynamic_wrapper_closes = 0
+                self._literal_callable_state = "search"
+                return False, False
+            self._literal_callable_state = "search"
+            return False, False
+
+        if self._literal_callable_state == "after_close":
+            if byte in (ord("]"), ord(")")):
+                self._literal_callable_closes += 1
+                if self._literal_callable_closes > 32:
+                    return True, True
+                return False, True
+            if byte == ord("["):
+                self._phase = "after_callable_expression"
+                self._dynamic_wrapper_closes = 0
+                self._literal_callable_state = "search"
+                return False, False
+            if byte == ord("("):
+                self._phase = "after_name"
+                self._literal_callable_state = "search"
+                return False, False
+            self._literal_callable_state = "search"
+            self._literal_callable_closes = 0
+        return False, False
 
     def _observe_alias(self, byte: int) -> bool:
         if self._alias_tracking_overflow:
