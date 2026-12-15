@@ -110,19 +110,33 @@ _PHP_PUBLIC_DEFINE_PATTERN: Final = re.compile(
 # Match dangerous names even as quoted callbacks or imports. There is no list
 # of callback consumers: register_shutdown_function/ob_start/etc. need no rules.
 _PHP_RISK_PATTERN: Final = re.compile(
-    rb"\b(?:define|eval|assert|base64_decode|hex2bin|rawurldecode|urldecode|"
+    rb"\b(?:define|eval|assert|chr|implode|join|base64_decode|hex2bin|rawurldecode|urldecode|"
     rb"str_rot13|strrev|unserialize|parse_str|extract|call_user_func(?:_array)?|"
     rb"forward_static_call(?:_array)?|create_function|fromcallable|"
     rb"[a-z0-9_]*callback[a-z0-9_]*|reflection[a-z0-9_]*)\b"
     rb"|\$\s*(?:\$|\{)|->\s*(?:\$|\{)|\$[a-z_][a-z0-9_]*\s*(?:\(|::)"
     rb"|[\]\)]\s*\(|['\"]\s*\(|<<<|`|\#\["
-    rb"|['\"]\s*(?:\.|/\*)|\.=|\\(?:x[0-9a-f]|u\{|[0-7])"
+    rb"|['\"]\s*(?:\.|/[/*]|\#)|\.=|\\(?:x[0-9a-f]|u\{|[0-7])"
     rb"|\[\s*(?:\$|\(|/\*|[a-z_\\][a-z0-9_\\]*\s*\()"
+    rb"|(?<![$a-z0-9_])(?!(?:php)\b)[a-z_][a-z0-9_]*\s*//"
     rb"|\)\s*=>|\b(?:name|key)\s*:\s*\$"
     rb"|[^\s]{256}",
     re.IGNORECASE,
 )
 _WHITESPACE_PATTERN: Final = re.compile(rb"\s+")
+# These are bounded ambiguity markers, not a language parser. A long call is
+# excluded before its opening can roll out of the fixed scan window.
+_PHP_DYNAMIC_CALL: Final = re.compile(
+    rb"(?:\b(?!(?:foreach|if|while|switch|for|catch|isset|empty|unset|array)\b)"
+    rb"[a-z_\\][a-z0-9_\\]*\s*|\*/\s*)"
+    rb"\([^)]{0,256}(?:\$|[^)]{256})",
+    re.IGNORECASE,
+)
+_COMPUTED_PROPERTY: Final = re.compile(
+    rb"(?:\{\s*(?:\[|/\*|//)|\[\s*[a-z_][a-z0-9_]*\s*\[|"
+    rb"\[[^\]]{0,256}(?:\]\s*:|/\*|[^\]]{256}))",
+    re.IGNORECASE,
+)
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
 _SCAN_WINDOW_BYTES: Final = 1024
 _SCAN_BLOCK_BYTES: Final = 4096
@@ -285,12 +299,14 @@ class _SecretContentScanner:
             or _LONG_SECRET_NAME_PATTERN.search(window)
         )
         self._php |= b"<?" in window
+        self._detected |= bool(_COMPUTED_PROPERTY.search(window))
         self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
         # Defer the rolling suffix until its bounded public-define exception
         # is complete. Mask only its keyword; unsafe values remain visible.
         masked = _PHP_PUBLIC_DEFINE_PATTERN.sub(lambda m: b" " * 6 + m.group()[6:], window)
         stable = len(window) if final else max(0, len(window) - _SCAN_WINDOW_BYTES)
         self._php_risk |= any(m.start() < stable for m in _PHP_RISK_PATTERN.finditer(masked))
+        self._php_risk |= any(m.start() < stable for m in _PHP_DYNAMIC_CALL.finditer(masked))
         self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
         self._detected |= self._php and self._php_risk
 
