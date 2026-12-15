@@ -157,6 +157,7 @@ _SAFE_CONTROLS: tuple[bytes, ...] = (
     b"const public_name /* ordinary */ = 'label';",
     b"const items = [1, 2]; const total = 1 + 2; render('public');",
     b"const nested = [[1], [2]]; const total = 1 + 2;",
+    b"config['public'] = 'label'; config[\"other\"] = 'label';",
     b"https://example.invalid/public",
     b"http://fixture:@host.invalid/",
     b"http://:example@host.invalid/",
@@ -258,6 +259,12 @@ _CONSERVATIVE_PHP = (
 )
 
 _COMPUTED_OTHER = (
+    b"config['pass'+'word']='fixture';",
+    b"const k='pass'+'word'; config[k]='fixture';",
+    b"config[lookup('public')]='fixture';",
+    b"config[key /* public */] = 'fixture';",
+    b"config['pass' /* public */ + 'word'] = 'fixture';",
+    b"config['pa\\x73sword'] = 'fixture';",
     b"const cfg = { ['pass' + 'word']: 'fixture' };",
     b"const cfg = { ['pass' /* public */ + 'word']: 'fixture' };",
     b"// <?php\nconst cfg = { ['pass' + 'word']: 'fixture' };",
@@ -371,6 +378,17 @@ def test_computed_key_risk_survives_long_comment_and_split_chunks() -> None:
             detected = scanner.feed(payload[offset : offset + 4093]) or detected
             _assert_bounded_scanner_state(scanner)
         assert detected or scanner.finish()
+
+
+@pytest.mark.parametrize("prefix", [b"config['pass' /*", b"config[key /*", b"config['pass' + '"])
+def test_computed_member_long_gaps_are_excluded_with_bounded_state(prefix: bytes) -> None:
+    payload = prefix + b" public " * 10000 + b"*/ + 'word'] = 'fixture';"
+    scanner = _SecretContentScanner()
+    detected = False
+    for offset in range(0, len(payload), 4093):
+        detected = scanner.feed(payload[offset : offset + 4093]) or detected
+        _assert_bounded_scanner_state(scanner)
+    assert detected or scanner.finish()
 
 
 @pytest.mark.parametrize(
