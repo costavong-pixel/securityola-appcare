@@ -17,6 +17,7 @@ from appcare.backups.contracts import BackupTarget
 from appcare.backups.filesystem import _is_secret_path, _SecretContentScanner
 from appcare.revision import BaselineEntry
 from appcare.revision.mirror import _looks_secret
+from appcare.services.security import contains_credential_like
 
 
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
@@ -208,10 +209,12 @@ def test_p03_mirror_and_p04_source_share_provider_token_exclusion(token: bytes) 
     assert _scan_in_chunks(content, 3)
 
 
-def test_public_css_class_is_not_a_provider_token() -> None:
+def test_public_css_class_shared_helper_match_is_conservatively_excluded() -> None:
     content = b'<div class="task-container">public</div>'
     assert not _looks_secret(content)
-    assert not _scan_in_chunks(content, 3)
+    assert contains_credential_like(content.decode())  # embedded sk-container
+    assert _scan_in_chunks(content, 3)
+    assert not _scan_in_chunks(b'<div class="task-card">public</div>', 3)
 
 
 @pytest.mark.parametrize(
@@ -248,10 +251,101 @@ def test_long_pending_assignment_retains_constant_state() -> None:
     assert not scanner.feed(b"authorization")
     for _ in range(256):
         assert not scanner.feed(b" " * 4096)
-        assert len(scanner._tail) <= 4096
+        assert len(scanner._credentials._prefix) <= 12
         assert len(scanner._assignment_token) <= 128
     assert scanner.feed(b"=fixture-value")
     assert scanner.feed(b"public content")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "http://fixture:example-value@host.invalid/",
+        "HTTPS://fixture:example-value@host.invalid/",
+        "aaaaaaaa.bbbbbbbb.cccccccc",
+        "Bearer " + "a" * 20,
+        "Bearer\u00a0" + "a" * 20,
+        "Bearer\x1c" + "a" * 20,
+        "ſk-" + "a" * 8,
+        "prefix-sk-" + "a" * 8,
+        "xoxb-" + "a" * 8,
+        "ghp_" + "a" * 8,
+        "github_pat_" + "a" * 8,
+        "-----BEGIN " + "PUBLIC " * 1000 + "PRIVATE KEY-----",
+    ],
+    ids=[
+        "http",
+        "https",
+        "jwt",
+        "bearer",
+        "unicode-space",
+        "control-space",
+        "unicode-prefix",
+        "embedded-token",
+        "slack",
+        "github",
+        "github-pat",
+        "long-pem",
+    ],
+)
+def test_shared_helper_positive_matches_every_split(text: str) -> None:
+    assert contains_credential_like(text)
+    content = text.encode()
+    # Long spans are covered with tiny chunks below; all splits here cover
+    # the bounded candidate variants without quadratic long-file work.
+    splits = range(len(content) + 1) if len(content) < 200 else (0, 7, 4096, len(content))
+    for split in splits:
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"https://example.invalid/public",
+        b"http://fixture:@host.invalid/",
+        b"http://:example-value@host.invalid/",
+        b"aaaaaaaa.bbbbbbb.cccccccc",
+        b"aaaaaaa.bbbbbbbb.cccccccc",
+        b"aaaaaaaa.bbbbbbbb.ccccccc",
+        b"Bearer " + b"a" * 19,
+        b"nonBearer " + b"a" * 20,
+        b"nonAKIA" + b"A" * 16,
+        b"sk-" + b"a" * 7,
+        b'<div class="task-card">public</div>',
+    ],
+)
+def test_shared_helper_near_misses_remain_safe_at_every_split(content: bytes) -> None:
+    assert not contains_credential_like(content.decode())
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"http://" + b"u" * 100_000 + b":" + b"p" * 100_000 + b"@host.invalid",
+        b"a" * 100_000 + b"." + b"b" * 100_000 + b"." + b"c" * 8,
+        b"Bearer" + b" \t\n" * 40_000 + b"a" * 20,
+    ],
+    ids=["long-url", "long-jwt", "long-bearer"],
+)
+def test_long_shared_candidates_are_never_dropped(content: bytes) -> None:
+    assert contains_credential_like(content.decode())
+    assert _scan_in_chunks(content, 3)
+
+
+def test_long_safe_file_with_tiny_chunks_has_bounded_state() -> None:
+    scanner = _SecretContentScanner()
+    for _ in range(10_000):
+        assert not scanner.feed(b"public ")
+        assert len(scanner._credentials._prefix) <= 12
+        assert len(scanner._credentials._url) <= 4
+        assert len(scanner._credentials._pem) <= 16
+        assert len(scanner._credentials._tokens) <= 32
 
 
 def test_fstat_failure_closes_both_opened_descriptors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -485,6 +579,19 @@ def _account_sixty_bytes(budget: filesystem._CaptureByteBudget) -> str:
 @pytest.mark.parametrize(
     "payload",
     [
+        b"Bearer ----bearer" + b"a" * 10,
+        b"Bearer ....Bearer" + b"a" * 10,
+        b"<?php $password = '' . 'fixture-value';",
+        b"<?php $password = '' /* <? */ . 'fixture-value';",
+        b"<?php $password = '' /* ?> <? */ . 'fixture-value';",
+        b"$password = '' /* <? */ . 'fixture-value';",
+        b"<?php $options = ['token' => '' . 'fixture-value'];",
+        b"<?php $password = '   ' . 'fixture-value';",
+        b"<?php $options = ['token' => '   ' . 'fixture-value'];",
+        b"http://fixture:example-value@host.invalid/",
+        b"aaaaaaaa.bbbbbbbb.cccccccc",
+        b"Bearer " + b"a" * 20,
+        b"sk-" + b"a" * 8,
         b"passphrase=fixture-value",
         b"secret_key=fixture-value",
         b"connection_string=fixture-value",
@@ -585,3 +692,86 @@ def test_bounded_content_methods_preserve_legitimate_control(
         source._root_identity = (1, 1)
         assert source.capture(target).entries[0].sha256 == hashlib.sha256(payload).hexdigest()
     assert memory.closed
+
+
+@pytest.mark.parametrize("separator", [b"----", b"....", b"----.", b"~~~~"])
+@pytest.mark.parametrize("nested", [b"Bearer", b"bearer", b"bEaReR"])
+def test_bearer_overlapping_candidate_is_retained_at_every_split(
+    separator: bytes, nested: bytes
+) -> None:
+    content = b"Bearer " + separator + nested + b"a" * 10
+    assert contains_credential_like(content.decode())
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<?php $password = '' . 'fixture-value';",
+        b"<?php $options = ['token' => '' . 'fixture-value'];",
+        b"<?php $password = '   ' . 'fixture-value';",
+        b"<?php $options = ['token' => '   ' . 'fixture-value'];",
+        b'<?php $password = "" . "fixture-value";',
+        b"<?php $password = '' /* public comment */ . 'fixture-value';",
+        b"<?php $password = '' // public comment\n . 'fixture-value';",
+        b"<?php $password = ''\n . 'fixture-value';",
+        b"<?php $options = ['token' => '' /* public */\n . 'fixture-value'];",
+        b"<?php $password = '' ?: 'fixture-value';",
+        b"<?php $password = '' + $fixture;",
+        b"<?php $password = '   ';",
+    ],
+)
+def test_empty_or_whitespace_secret_literal_does_not_hide_expression(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("prefix", [b"<?php $password = ''", b"$password = ''"])
+@pytest.mark.parametrize("tag", [b"<?", b"?> <?", b"<?="])
+def test_empty_php_assignment_comment_cannot_restart_tag_parser(prefix: bytes, tag: bytes) -> None:
+    content = prefix + b" /* " + tag + b" */\n . 'fixture-value';"
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(content[:split]) or scanner.feed(content[split:])
+    assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<?php $password = ''; echo 'public';",
+        b"<?php $password = '' /* public comment */; echo 'public';",
+        b"<?php $password = '' /* <? */; echo 'public';",
+        b"<?php $password = '' /* ?> <? */; echo 'public';",
+        b"<?php $password = '' // public comment\n; echo 'public';",
+        b"<?php $options = ['token' => '', 'label' => 'public'];",
+        b"<?php $options = ['token' => '' /* public */];",
+        b"<?php $password = '' ?>public content",
+        b"<?php $password = '' ?>Don't panic <?php $token = '';",
+        b"<?php $password = '' ?>password = ''\npublic content",
+        b'public example: {"token": ""}',
+        b"password = ''\npublic content",
+    ],
+)
+def test_terminated_empty_secret_literal_remains_safe_at_every_split(content: bytes) -> None:
+    for split in range(len(content) + 1):
+        scanner = _SecretContentScanner()
+        assert not scanner.feed(content[:split])
+        assert not scanner.feed(content[split:])
+    assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize("kind", ["assignment", "quoted-key"])
+def test_long_empty_secret_expression_tail_retains_constant_state(kind: str) -> None:
+    start = b"<?php $password = ''" if kind == "assignment" else b"<?php $options = ['token' => ''"
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(start)
+    for _ in range(1000):
+        assert not scanner.feed(b" \t\n")
+    assert scanner.feed(b". 'fixture-value';")
+    assert len(scanner._credentials._bearers) <= 21
