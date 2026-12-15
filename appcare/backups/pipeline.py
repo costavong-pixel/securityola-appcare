@@ -16,6 +16,7 @@ from .contracts import (
     BackupVault,
     EnvelopeEncryptor,
     RestoreTarget,
+    _is_filesystem_reference,
     utc,
     validate_backup_id,
     validate_isolated_child,
@@ -187,6 +188,8 @@ class BackupCoordinator:
             raise BackupError("vault destination does not match backup request")
         if getattr(source, "requires_streaming", False) is True:
             raise BackupError("backup source requires the streaming artifact path")
+        if _is_filesystem_reference(request.target.source_reference):
+            raise BackupError("filesystem backup requires the policy-bound streaming artifact path")
         # BackupTarget and BackupDestination validate in their constructors;
         # repeat the identity checks before invoking injected source/vault code.
         BackupTarget(
@@ -353,6 +356,18 @@ class BackupCoordinator:
                 raise BackupError("restore application mismatch")
             if artifact.manifest.target.target_reference != target.target_reference:
                 raise BackupError("restore target mismatch")
+            if artifact.manifest.filesystem_bound and (
+                artifact.manifest.filesystem_policy_version is None
+                or artifact.manifest.filesystem_policy_digest is None
+                or target.expected_policy_version is None
+                or target.expected_policy_digest is None
+            ):
+                raise BackupError("restore filesystem policy binding is required")
+            if (
+                artifact.manifest.filesystem_policy_version != target.expected_policy_version
+                or artifact.manifest.filesystem_policy_digest != target.expected_policy_digest
+            ):
+                raise BackupError("restore filesystem policy mismatch")
             components = self._verify_artifact(artifact, encryptor=encryptor)
             restored_root = validate_isolated_child(
                 target.root, "restored", field="restore destination"

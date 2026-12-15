@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import json
 import os
 import re
 import stat
@@ -27,12 +28,19 @@ from ..revision import CapturedApplicationRevision, EvidenceClass, is_secret_pat
 from ..services.security import (
     CREDENTIAL_IDENTIFIER_BYTES,
     CREDENTIAL_TOKEN_PREFIXES_BYTES,
+    SECRET_IDENTIFIER_CORE_WORDS,
     SECRET_IDENTIFIER_PATTERN_BYTES,
     contains_credential_like,
 )
 from .contracts import BackupBoundaryError, BackupTarget, validate_path_segment
 from .models import BackupComponent
 from .paths import validate_read_only_source
+from .policy import (
+    CONTENT_DATA_CLASSES,
+    FILESYSTEM_DATA_CLASSES,
+    FilesystemContentPolicy,
+    FilesystemPolicyError,
+)
 
 
 class FilesystemSourceError(BackupBoundaryError):
@@ -55,6 +63,8 @@ class FilesystemEntryClass(StrEnum):
     SPECIAL_FILE_DENIED = "special_file_denied"
     HARDLINK_DENIED = "hardlink_denied"
     OVERSIZED_DENIED = "oversized_denied"
+    UNKNOWN_UNAPPROVED = "unknown_unapproved"
+    POLICY_EXCLUDED = "policy_excluded"
 
 
 _MAX_ENTRIES: Final = 100_000
@@ -63,8 +73,8 @@ _MAX_TOTAL_BYTES: Final = 2 * 1024 * 1024 * 1024
 _MAX_CHUNK_BYTES: Final = 8 * 1024 * 1024
 _MAX_SYMLINK_BYTES: Final = 4096
 _SECRET_DIRECTORY_NAMES: Final = frozenset({".ssh", "secrets", "credentials"})
-# Executable scripts and script-capable markup/templates are metadata-only:
-# indirect writes cannot be classified reliably by a bounded raw scanner.
+# Unapproved config and script-like names retain metadata only. Explicitly
+# admitted paths are still subject to the complete-file secret deny scan.
 _CONFIG_SUFFIXES: Final = (
     ".cfg",
     ".conf",
@@ -213,6 +223,90 @@ _DYNAMIC_MEMBER: Final = re.compile(
     rb"[a-z0-9_$\x80-\xff]*\s*//|(?:[\]\)]|\?\.)\s*//",
     re.IGNORECASE,
 )
+# Reflective writes can assemble a key without exposing a secret word. Treat
+# these write primitives and ambiguous comments near their receivers as risky;
+# a small literal Reflect.set call is the sole bounded public exception.
+_DYNAMIC_WRITE_PRIMITIVE: Final = re.compile(
+    rb"\b(?:reflect\s*\.\s*set\b|object\s*\.\s*defineproperty\b|"
+    rb"reflect\s*\[\s*['\"]set['\"]\s*\]|"
+    rb"object\s*\[\s*['\"]defineproperty['\"]\s*\]|"
+    rb"(?:reflect|object)\s*(?:\.\s*)?(?:/\*|//))",
+    re.IGNORECASE,
+)
+# Destructuring can hide a reflective write behind an arbitrary alias. Exclude
+# a bounded binding from these providers, plus comments or overflow around an
+# ambiguous declaration, without tracking bindings or parsing expressions.
+_DESTRUCTURED_WRITE_PRIMITIVE: Final = re.compile(
+    rb"(?:\{[^{}]{0,256}\}\s*=\s*(?:reflect|object)\b|"
+    rb"\b(?:const|let|var)\s*\{[^{}]{0,256}"
+    rb"(?:\}\s*(?:/\*|//)|\}\s*=\s*(?:/\*|//)|[^{}]{256}))",
+    re.IGNORECASE,
+)
+# Shared credential names assembled from quoted literals are ambiguous. The
+# finite prefix set is derived from the same vocabulary used by security.py.
+_SECRET_FRAGMENT_PREFIXES: Final = frozenset(
+    word[:index] for word in SECRET_IDENTIFIER_CORE_WORDS for index in range(1, len(word))
+)
+_LITERAL_NAME_FRAGMENT: Final = re.compile(rb"(['\"])([a-z0-9_-]{1,64})\1", re.IGNORECASE)
+_LONG_LITERAL_NAME_FRAGMENT: Final = re.compile(rb"['\"][a-z0-9_-]{65}", re.IGNORECASE)
+_MAX_LITERAL_PREFIXES: Final = 256
+# Without interpreting a programming language, escaped characters, templates,
+# and common string transformations cannot be proven to construct public
+# names. Deny the complete file when these bounded markers appear.
+_ENCODED_NAME_AMBIGUITY: Final = re.compile(rb"(?:`|\\(?:x|u|[0-7]))", re.IGNORECASE)
+# These platform decoders can produce credential names without recognizable
+# literal fragments. Exclude their uses, including aliases, whole-file.
+_DECODING_PRIMITIVE: Final = re.compile(
+    rb"(?<![a-zA-Z0-9_$])(?:Buffer|ArrayBuffer|SharedArrayBuffer|TextDecoder|"
+    rb"DataView|Uint8Array|Uint8ClampedArray|URLSearchParams|URL|querystring|"
+    rb"decodeURIComponent|decodeURI|unescape)(?![a-zA-Z0-9_$])"
+)
+_TRANSFORM_NAMES: Final = (
+    rb"(?:replaceall|replace|normalize|charcodeat|charat|concat|substring|substr|slice|"
+    rb"tolowercase|touppercase|fromcharcode|fromcodepoint|decodeuricomponent|decodeuri|"
+    rb"unescape|escape|atob|btoa|base64_decode|hex2bin|split|join|parseint)"
+)
+_STRING_TRANSFORM_PRIMITIVE: Final = re.compile(
+    rb"(?:\.\s*"
+    + _TRANSFORM_NAMES
+    + rb"\b|\*/\s*"
+    + _TRANSFORM_NAMES
+    + rb"\b|\b"
+    + _TRANSFORM_NAMES
+    + rb"\s*(?:['\"]\s*\]\s*)?\()",
+    re.IGNORECASE,
+)
+# Numeric toString(radix) can synthesize names without literal fragments.
+# Permit only an unambiguous no-argument call; references and other calls fail
+# closed, including computed literal access and aliases.
+_TOSTRING_ACCESS: Final = re.compile(
+    rb"(?:\.\s*tostring\b|\[\s*['\"]tostring['\"]\s*\]|\*/\s*tostring\b)",
+    re.IGNORECASE,
+)
+_TOSTRING_EMPTY_CALL: Final = re.compile(
+    rb"(?:\.\s*tostring\b|\[\s*['\"]tostring['\"]\s*\])\s*\(\s*\)",
+    re.IGNORECASE,
+)
+# RegExp.source can extract a secret-shaped key without any quoted fragments.
+# Exclude ambiguous source-property access without identifying receiver types.
+_SOURCE_ACCESS: Final = re.compile(
+    rb"(?:\.\s*source\b|\[\s*['\"]source['\"]\s*\]|\*/\s*source\b)",
+    re.IGNORECASE,
+)
+# Regex/string extraction can materialize a credential name from source text.
+# Treat extraction method access as ambiguous, irrespective of receiver type.
+_REGEX_EXTRACTION: Final = re.compile(
+    rb"(?:\.\s*(?:exec|matchall|match)\b|"
+    rb"\[\s*['\"](?:exec|matchall|match)['\"]\s*\]|"
+    rb"\*/\s*(?:exec|matchall|match)\b)",
+    re.IGNORECASE,
+)
+_REFLECT_PUBLIC_CALL: Final = re.compile(
+    rb"\breflect\s*\.\s*set\s*\(\s*[a-z_$][a-z0-9_$]{0,63}\s*,\s*"
+    rb"(?P<kq>['\"])(?P<key>[a-z0-9_-]{1,64})(?P=kq)\s*,\s*"
+    rb"(?P<vq>['\"])[a-z0-9_ -]{0,128}(?P=vq)\s*\)",
+    re.IGNORECASE,
+)
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
 _SCAN_WINDOW_BYTES: Final = 1024
 _SCAN_BLOCK_BYTES: Final = 4096
@@ -347,6 +441,7 @@ class _SecretContentScanner:
         self._raw_tail = b""
         self._php = False
         self._php_risk = False
+        self._literal_prefixes: set[bytes] = set()
         self._detected = False
 
     def feed(self, chunk: bytes) -> bool:
@@ -374,19 +469,70 @@ class _SecretContentScanner:
             or _NAMED_COMMENT_PATTERN.search(window)
             or _LONG_SECRET_NAME_PATTERN.search(window)
             or _EXECUTABLE_CONTENT.search(window)
+            or _LONG_LITERAL_NAME_FRAGMENT.search(window)
+            or _ENCODED_NAME_AMBIGUITY.search(window)
         )
         self._php |= b"<?" in window
         self._detected |= bool(_COMPUTED_PROPERTY.search(window))
+        self._detected |= bool(_DESTRUCTURED_WRITE_PRIMITIVE.search(window))
         self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
         # Defer the rolling suffix until its bounded public-define exception
         # is complete. Mask only its keyword; unsafe values remain visible.
         masked = _PHP_PUBLIC_DEFINE_PATTERN.sub(lambda m: b" " * 6 + m.group()[6:], window)
         stable = len(window) if final else max(0, len(window) - _SCAN_WINDOW_BYTES)
+        self._scan_literal_fragments(window, stable)
+        masked_reflect = _REFLECT_PUBLIC_CALL.sub(
+            lambda m: (
+                m.group() if _SECRET_NAME_PATTERN.search(m.group("key")) else b" " * len(m.group())
+            ),
+            window,
+        )
+        self._detected |= any(
+            m.start() < stable for m in _DYNAMIC_WRITE_PRIMITIVE.finditer(masked_reflect)
+        )
+        self._detected |= any(
+            m.start() < stable for m in _STRING_TRANSFORM_PRIMITIVE.finditer(window)
+        )
+        self._detected |= any(m.start() < stable for m in _DECODING_PRIMITIVE.finditer(window))
+        masked_tostring = _TOSTRING_EMPTY_CALL.sub(lambda m: b" " * len(m.group()), window)
+        self._detected |= any(
+            m.start() < stable for m in _TOSTRING_ACCESS.finditer(masked_tostring)
+        )
+        self._detected |= any(m.start() < stable for m in _SOURCE_ACCESS.finditer(window))
+        self._detected |= any(m.start() < stable for m in _REGEX_EXTRACTION.finditer(window))
         self._detected |= any(m.start() < stable for m in _DYNAMIC_MEMBER.finditer(window))
         self._php_risk |= any(m.start() < stable for m in _PHP_RISK_PATTERN.finditer(masked))
         self._php_risk |= any(m.start() < stable for m in _PHP_DYNAMIC_CALL.finditer(masked))
         self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
         self._detected |= self._php and self._php_risk
+
+    def _scan_literal_fragments(self, window: bytes, stable: int) -> None:
+        """Recognize split shared names with fixed memory, without parsing code."""
+        for match in _LITERAL_NAME_FRAGMENT.finditer(window):
+            if match.start() >= stable:
+                break
+            fragment = match.group(2).lower()
+            candidates: set[bytes] = set()
+            for prefix in self._literal_prefixes:
+                current = prefix
+                for byte in fragment:
+                    current += bytes((byte,))
+                    if current in SECRET_IDENTIFIER_CORE_WORDS:
+                        self._detected = True
+                        return
+                    if current not in _SECRET_FRAGMENT_PREFIXES:
+                        break
+                else:
+                    candidates.add(current)
+            candidates.update(
+                fragment[index:]
+                for index in range(len(fragment))
+                if fragment[index:] in _SECRET_FRAGMENT_PREFIXES
+            )
+            if len(self._literal_prefixes | candidates) > _MAX_LITERAL_PREFIXES:
+                self._detected = True
+                return
+            self._literal_prefixes.update(candidates)
 
     def finish(self) -> bool:
         """Flush all pending risk checks before any classification or release."""
@@ -435,6 +581,7 @@ class FilesystemEntry:
     ctime_ns: int = 0
     sha256: str | None = None
     symlink_target: str | None = None
+    policy_class: str = "UNKNOWN_UNAPPROVED"
 
     def __post_init__(self) -> None:
         _validate_relative_path(self.relative_path)
@@ -442,6 +589,11 @@ class FilesystemEntry:
             object.__setattr__(self, "entry_type", FilesystemEntryType(self.entry_type))
         if not isinstance(self.classification, FilesystemEntryClass):
             object.__setattr__(self, "classification", FilesystemEntryClass(self.classification))
+        if (
+            not isinstance(self.policy_class, str)
+            or self.policy_class not in FILESYSTEM_DATA_CLASSES
+        ):
+            raise FilesystemSourceError("filesystem entry policy classification is invalid")
         for name in (
             "size_bytes",
             "mode",
@@ -474,9 +626,15 @@ class FilesystemEntry:
 
     def as_dict(self) -> dict[str, object]:
         return {
-            "relative_path": self.relative_path,
+            "relative_path": (
+                "<credential-name-redacted>"
+                if contains_credential_like(self.relative_path)
+                else self.relative_path
+            ),
             "entry_type": self.entry_type.value,
             "classification": self.classification.value,
+            "reason": self.classification.value,
+            "policy_class": self.policy_class,
             "size_bytes": self.size_bytes,
             "mode": self.mode,
             "device": self.device,
@@ -487,13 +645,19 @@ class FilesystemEntry:
             "mtime_ns": self.mtime_ns,
             "ctime_ns": self.ctime_ns,
             "sha256": self.sha256,
-            "symlink_target": self.symlink_target,
+            # Links are never followed or restored. Their target may itself
+            # contain credential material and is unnecessary in evidence.
+            "symlink_target": None,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class FilesystemCapture:
-    """Metadata-only capture result with a deterministic manifest digest."""
+    """Metadata-only capture result with a deterministic manifest digest.
+
+    Included and excluded file counts partition regular files. Unknown count
+    covers every entry type, matching the UNKNOWN_UNAPPROVED data-class count.
+    """
 
     root: str
     root_device: int
@@ -501,6 +665,37 @@ class FilesystemCapture:
     entries: tuple[FilesystemEntry, ...]
     included_bytes: int
     manifest_digest: str
+    policy_version: str | None = None
+    policy_digest: str | None = None
+    classification_counts: tuple[tuple[str, int], ...] = ()
+    data_class_counts: tuple[tuple[str, int], ...] = ()
+    included_file_count: int = 0
+    excluded_file_count: int = 0
+    unknown_unapproved_count: int = 0
+    required_file_excluded: int = 0
+    required_files_complete: bool = False
+
+    def as_dict(self) -> dict[str, object]:
+        """Return sanitized capture evidence for an eventual artifact writer."""
+
+        return {
+            "policy_version": self.policy_version,
+            "policy_digest": self.policy_digest,
+            "entries": [entry.as_dict() for entry in self.entries],
+            "classification_counts": dict(self.classification_counts),
+            "data_class_counts": dict(self.data_class_counts),
+            "included_file_count": self.included_file_count,
+            "excluded_file_count": self.excluded_file_count,
+            "required_file_excluded_count": self.required_file_excluded,
+            "unknown_unapproved_count": self.unknown_unapproved_count,
+            "included_bytes": self.included_bytes,
+            "required_files_complete": self.required_files_complete,
+        }
+
+    def canonical_manifest_bytes(self) -> bytes:
+        return json.dumps(
+            self.as_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
 
 
 @dataclass(slots=True)
@@ -580,6 +775,7 @@ def _entry_from_stat(
     entry_type: FilesystemEntryType,
     classification: FilesystemEntryClass,
     symlink_target: str | None = None,
+    policy_class: str = "UNKNOWN_UNAPPROVED",
 ) -> FilesystemEntry:
     return FilesystemEntry(
         relative_path=relative_path,
@@ -595,6 +791,7 @@ def _entry_from_stat(
         mtime_ns=getattr(metadata, "st_mtime_ns", 0),
         ctime_ns=getattr(metadata, "st_ctime_ns", 0),
         symlink_target=symlink_target,
+        policy_class=policy_class,
     )
 
 
@@ -614,12 +811,13 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None = None,
+        policy: FilesystemContentPolicy | None = None,
     ) -> None:
         if not isinstance(revision, CapturedApplicationRevision):
             raise FilesystemSourceError("captured application revision is required")
         if revision.evidence_class is not EvidenceClass.REAL_TARGET:
             raise FilesystemSourceError("live filesystem revision is required")
-        self._initialize(revision, limits=limits)
+        self._initialize(revision, limits=limits, policy=policy, fixture_policy=False)
 
     @classmethod
     def for_fixture(
@@ -627,6 +825,7 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None = None,
+        policy: FilesystemContentPolicy | None = None,
     ) -> LinuxFilesystemBackupSource:
         """Build an explicitly fixture-scoped source for repository tests only."""
 
@@ -635,7 +834,7 @@ class LinuxFilesystemBackupSource:
         if revision.evidence_class is EvidenceClass.REAL_TARGET:
             raise FilesystemSourceError("fixture source cannot carry real-target evidence")
         instance = cls.__new__(cls)
-        instance._initialize(revision, limits=limits)
+        instance._initialize(revision, limits=limits, policy=policy, fixture_policy=True)
         return instance
 
     def _initialize(
@@ -643,6 +842,8 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None,
+        policy: FilesystemContentPolicy | None,
+        fixture_policy: bool,
     ) -> None:
         if revision.source_type != "direct-filesystem":
             raise FilesystemSourceError("filesystem source requires a direct-filesystem revision")
@@ -651,6 +852,23 @@ class LinuxFilesystemBackupSource:
         if revision._source_root_identity is None:
             raise FilesystemSourceError("filesystem revision lacks root identity")
         self.revision = revision
+        if policy is not None:
+            if type(policy) is not FilesystemContentPolicy:
+                raise FilesystemSourceError("filesystem content policy is invalid")
+            try:
+                policy = policy.validated_snapshot(revision)
+            except FilesystemPolicyError as exc:
+                raise FilesystemSourceError("filesystem content policy binding is invalid") from exc
+        self._policy = policy
+        self._policy_bound = policy
+        self._policy_identity = (policy.version, policy.digest) if policy is not None else None
+        # A self-hashed caller record is not approval authority. Until an
+        # authoritative policy verifier exists, real-target content is denied.
+        self._fixture_policy = fixture_policy
+        if policy is not None:
+            paths = [entry.relative_path.casefold() for entry in revision.manifest]
+            if len(paths) != len(set(paths)):
+                raise FilesystemSourceError("filesystem revision paths are case ambiguous")
         self._revision_entries = {entry.relative_path: entry for entry in revision.manifest}
         if os.name != "posix" or not all(
             hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
@@ -710,6 +928,7 @@ class LinuxFilesystemBackupSource:
     def _validate_target(self, target: BackupTarget) -> None:
         if not isinstance(target, BackupTarget):
             raise FilesystemSourceError("backup target is invalid")
+        self._validate_policy()
         expected_source_reference = filesystem_source_reference(
             self.root,
             tenant_id=self.revision.tenant_id,
@@ -723,6 +942,30 @@ class LinuxFilesystemBackupSource:
             or target.source_reference != expected_source_reference
         ):
             raise FilesystemSourceError("backup target is not bound to the filesystem root")
+
+    def _validate_policy(self) -> None:
+        identity = (self._policy.version, self._policy.digest) if self._policy is not None else None
+        if self._policy is not self._policy_bound or identity != self._policy_identity:
+            raise FilesystemSourceError("filesystem content policy changed during capture")
+        if self._policy is not None:
+            try:
+                self._policy.validate_scope(self.revision)
+            except FilesystemPolicyError as exc:
+                raise FilesystemSourceError("filesystem content policy binding is invalid") from exc
+
+    def _policy_classification_for(self, relative_path: str) -> str:
+        self._validate_policy()
+        if self._policy is None or not self._fixture_policy or relative_path == ".":
+            return "UNKNOWN_UNAPPROVED"
+        return self._policy.classification_for(relative_path)
+
+    def _policy_permits(self, relative_path: str) -> bool:
+        classification = self._policy_classification_for(relative_path)
+        return (
+            self._policy is not None
+            and classification in CONTENT_DATA_CLASSES
+            and classification in self._policy._allowed_index
+        )
 
     def _check_root_identity(self) -> None:
         try:
@@ -750,6 +993,7 @@ class LinuxFilesystemBackupSource:
             root_metadata,
             entry_type=FilesystemEntryType.DIRECTORY,
             classification=FilesystemEntryClass.SAFE_DIRECTORY,
+            policy_class="MANIFEST_METADATA",
         )
         self._validate_revision_entry(root_entry)
         seen_paths = {root_entry.relative_path}
@@ -797,6 +1041,7 @@ class LinuxFilesystemBackupSource:
                         before,
                         entry_type=FilesystemEntryType.DIRECTORY,
                         classification=FilesystemEntryClass.SAFE_DIRECTORY,
+                        policy_class=expected.policy_class,
                     )
                     != expected
                 ):
@@ -819,6 +1064,7 @@ class LinuxFilesystemBackupSource:
                             entry_type=FilesystemEntryType.SYMLINK,
                             classification=FilesystemEntryClass.SYMLINK_DENIED,
                             symlink_target=_readlink_at(directory_fd, name),
+                            policy_class="PROHIBITED",
                         )
                     elif stat.S_ISDIR(metadata.st_mode):
                         excluded = _is_secret_path(relative_path) or self._baseline_excludes_secret(
@@ -832,6 +1078,11 @@ class LinuxFilesystemBackupSource:
                                 FilesystemEntryClass.SECRET_EXCLUDED
                                 if excluded
                                 else FilesystemEntryClass.SAFE_DIRECTORY
+                            ),
+                            policy_class=(
+                                "SECRET_EXCLUDED"
+                                if excluded
+                                else self._policy_classification_for(relative_path)
                             ),
                         )
                         if not excluded:
@@ -864,22 +1115,36 @@ class LinuxFilesystemBackupSource:
                 metadata,
                 entry_type=FilesystemEntryType.SPECIAL,
                 classification=FilesystemEntryClass.SPECIAL_FILE_DENIED,
+                policy_class="PROHIBITED",
             )
+        policy_class = self._policy_classification_for(relative_path)
         if os.name == "posix" and metadata.st_nlink > 1:
             classification = FilesystemEntryClass.HARDLINK_DENIED
+            policy_class = "PROHIBITED"
         elif _is_secret_path(relative_path) or self._baseline_excludes_secret(relative_path):
             classification = FilesystemEntryClass.SECRET_EXCLUDED
-        elif _is_config_path(relative_path):
+            policy_class = "SECRET_EXCLUDED"
+        elif _is_config_path(relative_path) and not self._policy_permits(relative_path):
             classification = FilesystemEntryClass.CONFIG_METADATA_ONLY
         elif metadata.st_size > self.limits.max_file_bytes:
             classification = FilesystemEntryClass.OVERSIZED_DENIED
+            policy_class = "PROHIBITED"
         else:
-            classification = FilesystemEntryClass.SAFE_FILE
+            classification = (
+                FilesystemEntryClass.SAFE_FILE
+                if self._policy_permits(relative_path)
+                else (
+                    FilesystemEntryClass.UNKNOWN_UNAPPROVED
+                    if policy_class == "UNKNOWN_UNAPPROVED"
+                    else FilesystemEntryClass.POLICY_EXCLUDED
+                )
+            )
         return _entry_from_stat(
             relative_path,
             metadata,
             entry_type=FilesystemEntryType.FILE,
             classification=classification,
+            policy_class=policy_class,
         )
 
     def _validate_readable_entry(self, target: BackupTarget, entry: FilesystemEntry) -> None:
@@ -895,7 +1160,7 @@ class LinuxFilesystemBackupSource:
             or baseline.classification != "included"
             or baseline.sha256 is None
             or _is_secret_path(entry.relative_path)
-            or _is_config_path(entry.relative_path)
+            or not self._policy_permits(entry.relative_path)
         ):
             raise FilesystemSourceError("filesystem entry is not readable")
         if entry.sha256 is not None and entry.sha256 != baseline.sha256:
@@ -923,6 +1188,7 @@ class LinuxFilesystemBackupSource:
         while chunk := _read_block(
             descriptor, block_bytes or self.limits.chunk_bytes, self.limits.chunk_bytes
         ):
+            self._validate_policy()
             budget.account(len(chunk))
             total += len(chunk)
             if total > self.limits.max_file_bytes:
@@ -934,6 +1200,7 @@ class LinuxFilesystemBackupSource:
         contains_secret = scanner.finish() or contains_secret
         _validate_file_identity(entry, os.fstat(descriptor))
         self._check_root_identity()
+        self._validate_policy()
         if total != before.st_size:
             raise FilesystemSourceError("filesystem file changed during capture")
         hexdigest = digest.hexdigest()
@@ -1014,6 +1281,7 @@ class LinuxFilesystemBackupSource:
             os.lseek(descriptor, 0, os.SEEK_SET)
             remaining = total
             for offset in range(0, len(block_digests), 32):
+                self._validate_policy()
                 self._check_root_identity()
                 _validate_file_identity(entry, os.fstat(descriptor))
                 block = _read_block(
@@ -1024,6 +1292,7 @@ class LinuxFilesystemBackupSource:
                     raise FilesystemSourceError("filesystem content changed during streaming")
                 remaining -= len(block)
                 for start in range(0, len(block), self.limits.chunk_bytes):
+                    self._validate_policy()
                     yield block[start : start + self.limits.chunk_bytes]
             if remaining or os.read(descriptor, 1):
                 raise FilesystemSourceError("filesystem file changed during capture")
@@ -1035,6 +1304,7 @@ class LinuxFilesystemBackupSource:
     def capture(self, target: BackupTarget) -> FilesystemCapture:
         """Capture a deterministic metadata manifest and per-file digests."""
 
+        self._validate_target(target)
         entries: list[FilesystemEntry] = []
         included_bytes = 0
         budget = _CaptureByteBudget(self.limits.max_total_bytes)
@@ -1043,7 +1313,11 @@ class LinuxFilesystemBackupSource:
                 contains_secret, size, digest = self._capture_file(target, entry, budget)
                 if contains_secret:
                     entries.append(
-                        replace(entry, classification=FilesystemEntryClass.SECRET_EXCLUDED)
+                        replace(
+                            entry,
+                            classification=FilesystemEntryClass.SECRET_EXCLUDED,
+                            policy_class="SECRET_EXCLUDED",
+                        )
                     )
                     continue
                 entry = replace(entry, size_bytes=size, sha256=digest)
@@ -1052,22 +1326,67 @@ class LinuxFilesystemBackupSource:
                     raise FilesystemSourceError("filesystem content differs from captured revision")
                 included_bytes += size
             entries.append(entry)
-        payload = "\n".join(
-            _canonical_entry_bytes(entry).decode("utf-8") for entry in entries
-        ).encode("utf-8")
-        return FilesystemCapture(
+        self._validate_target(target)
+        required = self._policy._required_paths if self._policy is not None else frozenset()
+        included = {
+            entry.relative_path
+            for entry in entries
+            if entry.entry_type is FilesystemEntryType.FILE
+            and entry.classification is FilesystemEntryClass.SAFE_FILE
+            and entry.sha256 is not None
+        }
+        required_file_excluded = len(required - included)
+        files = [entry for entry in entries if entry.entry_type is FilesystemEntryType.FILE]
+        included_file_count = len(included)
+        excluded_file_count = len(files) - included_file_count
+        unknown_unapproved_count = sum(
+            entry.policy_class == "UNKNOWN_UNAPPROVED" for entry in entries
+        )
+        counts = tuple(
+            sorted(
+                (
+                    classification.value,
+                    sum(entry.classification is classification for entry in entries),
+                )
+                for classification in FilesystemEntryClass
+            )
+        )
+        data_class_counts = tuple(
+            (data_class, sum(entry.policy_class == data_class for entry in entries))
+            for data_class in sorted(FILESYSTEM_DATA_CLASSES)
+        )
+        capture = FilesystemCapture(
             root=self.root.as_posix(),
             root_device=self._root_identity[0],
             root_inode=self._root_identity[1],
             entries=tuple(entries),
             included_bytes=included_bytes,
-            manifest_digest=hashlib.sha256(payload).hexdigest(),
+            manifest_digest="",
+            policy_version=self._policy.version if self._policy is not None else None,
+            policy_digest=self._policy.digest if self._policy is not None else None,
+            classification_counts=counts,
+            data_class_counts=data_class_counts,
+            included_file_count=included_file_count,
+            excluded_file_count=excluded_file_count,
+            unknown_unapproved_count=unknown_unapproved_count,
+            required_file_excluded=required_file_excluded,
+            required_files_complete=(
+                self._policy is not None
+                and self._fixture_policy
+                and bool(required)
+                and required_file_excluded == 0
+            ),
+        )
+        return replace(
+            capture, manifest_digest=hashlib.sha256(capture.canonical_manifest_bytes()).hexdigest()
         )
 
     def snapshot(self, target: BackupTarget) -> tuple[BackupComponent, ...]:
         """Compatibility snapshot for small fixtures; never use for large sites."""
 
+        self._validate_target(target)
         components: list[BackupComponent] = []
+        included_paths: set[str] = set()
         index = 0
         budget = _CaptureByteBudget(self.limits.max_total_bytes)
         for entry in self.iter_entries(target):
@@ -1087,7 +1406,10 @@ class LinuxFilesystemBackupSource:
                     payload=payload,
                 )
             )
+            included_paths.add(entry.relative_path)
             index += 1
+        if self._policy is not None and not self._policy._required_paths <= included_paths:
+            raise FilesystemSourceError("required filesystem content was excluded")
         if not components:
             raise FilesystemSourceError("filesystem source contains no safe files")
         return tuple(components)
@@ -1198,8 +1520,6 @@ def _validate_file_identity(entry: FilesystemEntry, metadata: os.stat_result) ->
 
 
 def _canonical_entry_bytes(entry: FilesystemEntry) -> bytes:
-    import json
-
     return json.dumps(
         entry.as_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")

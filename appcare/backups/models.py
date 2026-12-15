@@ -14,11 +14,13 @@ from .contracts import (
     BackupDestination,
     BackupTarget,
     RestoreTarget,
+    _is_filesystem_reference,
     _safe_reference,
     utc,
     validate_backup_id,
     validate_component_name,
     validate_metadata,
+    validate_policy_binding,
 )
 
 
@@ -83,9 +85,14 @@ class BackupManifest:
     source_captured_at: datetime
     rpo_target_seconds: int
     rto_target_seconds: int
+    filesystem_policy_version: str | None = None
+    filesystem_policy_digest: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backup_id", validate_backup_id(self.backup_id))
+        validate_policy_binding(self.filesystem_policy_version, self.filesystem_policy_digest)
+        if self.filesystem_bound and self.filesystem_policy_version is None:
+            raise ValueError("filesystem backup requires a policy version and digest")
         if not self.components:
             raise ValueError("backup must contain at least one component")
         names = [component.name for component in self.components]
@@ -100,6 +107,16 @@ class BackupManifest:
         utc(self.created_at)
         utc(self.source_captured_at)
 
+    @property
+    def filesystem_bound(self) -> bool:
+        """Identify filesystem content independently of optional policy metadata."""
+        return _is_filesystem_reference(self.target.source_reference) or any(
+            _is_filesystem_reference(component.source_reference)
+            or component.kind.strip().casefold() == "filesystem"
+            or component.kind.strip().casefold().startswith("filesystem-")
+            for component in self.components
+        )
+
     def as_dict(self) -> dict[str, object]:
         target = {
             "tenant_id": self.target.tenant_id,
@@ -109,7 +126,7 @@ class BackupManifest:
         }
         if self.target.target_reference is not None:
             target["target_reference"] = self.target.target_reference
-        return {
+        result: dict[str, object] = {
             "backup_id": self.backup_id,
             "target": target,
             "destination": {
@@ -137,6 +154,12 @@ class BackupManifest:
             "rpo_target_seconds": self.rpo_target_seconds,
             "rto_target_seconds": self.rto_target_seconds,
         }
+        if self.filesystem_policy_version is not None:
+            result["filesystem_policy"] = {
+                "version": self.filesystem_policy_version,
+                "digest": self.filesystem_policy_digest,
+            }
+        return result
 
     def canonical_bytes(self) -> bytes:
         return json.dumps(

@@ -17,7 +17,11 @@ from appcare.backups.contracts import BackupTarget
 from appcare.backups.filesystem import _is_secret_path, _SecretContentScanner
 from appcare.revision import BaselineEntry
 from appcare.revision.mirror import _looks_secret
-from appcare.services.security import contains_credential_like, is_secret_key
+from appcare.services.security import (
+    SECRET_IDENTIFIER_CORE_WORDS,
+    contains_credential_like,
+    is_secret_key,
+)
 
 # Synthetic-only contract cases replace PHP grammar permutations.
 _RAW_CREDENTIALS = (
@@ -160,6 +164,21 @@ _SAFE_CONTROLS: tuple[bytes, ...] = (
     b"const item = items[0x10]; const ratio = 1 + 2;",
     b"const nested = [[1], [2]]; const total = 1 + 2;",
     b"config['public'] = 'label'; config[\"other\"] = 'label';",
+    b"Reflect.set(config, 'public', 'label');",
+    b"const greeting = 'hello' + 'world';",
+    b"const buffer = 'public'; const status = 'Buffering';",
+    b"const url = 'https://example.invalid/public';",
+    b"const display = value.toString();",
+    b"const display = value.toString(  );",
+    b"const display = value['toString']();",
+    b"const matched = /hello/.test(value);",
+    b"const result = 'pass';",
+    b"const noun = 'word';",
+    b"const greeting = 'hello' /* ordinary comment */;",
+    b"const mirror = Reflect; // ordinary reference",
+    b"Reflect.get(config, 'public');",
+    b"const {public: label} = config;",
+    b"const data = {public:'label'}; // ordinary comment",
     b"config [ 'public' ] = 'label'; items [ 0 ] = 'label';",
     b"get_config()[0]; (config)['public']; config?.[0]; config /* note */ ['public'];",
     b"https://example.invalid/public",
@@ -272,6 +291,64 @@ _CONSERVATIVE_PHP = (
 )
 
 _COMPUTED_OTHER = (
+    b"const m=new Map(); m.set(/secret/.exec('secret')[0],'fixture');",
+    b"const m=new Map(); m.set(/api_key/.exec('api_key')[0],'fixture');",
+    b"const m=new Map(); m.set('token'.match(/token/)[0],'fixture');",
+    b"const r=/credential/; const extract=r['exec']; helper(extract('credential')[0]);",
+    b"const m=new Map(); m.set(/secret/.source,'fixture');",
+    b"const k=RegExp('secret').source; helper(k,'fixture');",
+    b"const k=/secret/['source']; helper(k,'fixture');",
+    b"const k=/secret/./* gap */source; helper(k,'fixture');",
+    b"const m=new Map(); m.set((1717162949).toString(36),'fixture');",
+    b"const t=(1717162949).toString; helper(t.call(1717162949,36),'fixture');",
+    b"helper((1717162949)['toString'](36),'fixture');",
+    b"helper(value.toString(radix),'fixture');",
+    b"const m=new Map(); m.set(new URLSearchParams('k=%73%65%63%72%65%74').get('k'),'fixture');",
+    b"const q=new URL('https://example.invalid/?k=%73%65%63%72%65%74'); "
+    b"helper(q.searchParams.get('k'));",
+    b"const parse=require('node:querystring').parse; helper(parse('k=%73%65%63%72%65%74'));",
+    b"const decode=decodeURIComponent; helper(decode('%73%65%63%72%65%74'),'fixture');",
+    b"const m=new Map(); m.set(Buffer.from('c2VjcmV0','base64').toString(),'fixture');",
+    b"const decode=Buffer.from; helper(decode('c2VjcmV0','base64'),'fixture');",
+    b"helper(new TextDecoder().decode(new Uint8Array([115,101,99,114,101,116])),'fixture');",
+    b"const bytes=Uint8Array.from([115,101,99,114,101,116]); helper(bytes,'fixture');",
+    b"const view=new DataView(new ArrayBuffer(8)); helper(view,'fixture');",
+    rb"m.set('\x73ec'+'ret','fixture');",
+    rb"m.set('\u0073ec'+'ret','fixture');",
+    b"m.set(`sec`+`ret`,'fixture');",
+    b"m.set('sec-ret'.replace('-', ''),'fixture');",
+    b"m.set('sec'+String.fromCharCode(114,101,116),'fixture');",
+    b"helper('sec-ret'.replace('-', ''),'fixture');",
+    b"const k='sec-ret';" + b" let filler='neutral';" * 400 + b"helper(k.replace('-', ''));",
+    b"const m=new Map(); m.set('sec'+'ret','fixture');",
+    b"helper('api'+'key','fixture');",
+    b"helper('to'+'ken','fixture');",
+    b"helper('s'+'e'+'c'+'r'+'e'+'t','fixture');",
+    b"const a='sec';" + b" let filler='neutral';" * 400 + b"const b='ret'; helper(a,b);",
+    b"Reflect.set(config, 'pass'+'word', 'fixture');",
+    b"Reflect.set(config, ['pass','word'].join(''), 'fixture');",
+    b"const a='pass', b='word'; setValue(config, a+b, 'fixture');",
+    b"const a='pass', b='word'; setValue(config, [a,b].join(''), 'fixture');",
+    b"const writer = config.set; writer('pass'+'word','fixture');",
+    b"config.set('pass'+'word','fixture');",
+    b"new Map([['pass'+'word','fixture']]);",
+    b"const a='pass';" + b" var n=1;" * 400 + b"const b='word'; helper(a,b,'fixture');",
+    b"const {set} = Reflect; set(config, 'pass'+'word', 'fixture');",
+    b"const {set: writer} = Reflect; writer(config, 'pass'+'word', 'fixture');",
+    b"const {defineProperty} = Object; defineProperty(config, 'pass'+'word', {value:'fixture'});",
+    b"const {defineProperty: write} = Object; write(config, 'pass'+'word', {value:'fixture'});",
+    b"const {set} = /* gap */ Reflect; set(config, 'pass'+'word', 'fixture');",
+    b"const {set} /* gap */ = Reflect; set(config, 'pass'+'word', 'fixture');",
+    b"const {" + b"x" * 300 + b"} = Reflect;",
+    b"Reflect.set(config, 'password', 'fixture');",
+    b"Reflect.set(config, key, 'fixture');",
+    b"Reflect /* gap */ . set(config, 'pass' + 'word', 'fixture');",
+    b"Reflect" + b" /* gap */" * 200 + b".set(config, 'pass'+'word', 'fixture');",
+    b"Object.defineProperty(config, 'pass'+'word', {value:'fixture'});",
+    b"Object.defineProperty(config, 'pass' /* gap */ + 'word', {value:'fixture'});",
+    b"Object.defineProperty(config, 'password', {value:'fixture'});",
+    b"Reflect['set'](config, 'pass'+'word', 'fixture');",
+    b"Object['defineProperty'](config, 'pass'+'word', {value:'fixture'});",
     b"get_config()[key] = 'fixture';",
     b"config?.[key] = 'fixture';",
     b"(config)[key] = 'fixture';",
@@ -371,6 +448,31 @@ def test_safe_controls_remain_includable_at_every_split(content: bytes) -> None:
 def test_named_data_uses_shared_redaction_vocabulary(name: bytes) -> None:
     assert is_secret_key(name.decode())
     for content in (name + b"=fixture", b'"' + name + b'":"fixture"'):
+        assert _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        b"secret",
+        b"token",
+        b"api_key",
+        b"credential",
+        b"authorization",
+        b"private_key",
+        b"private_token",
+        b"access_key",
+        b"access_token",
+        b"refresh_key",
+        b"refresh_token",
+        b"session_key",
+        b"session_token",
+    ],
+)
+def test_all_literal_splits_of_shared_credential_names_are_excluded(name: bytes) -> None:
+    assert name in SECRET_IDENTIFIER_CORE_WORDS
+    for index in range(1, len(name)):
+        content = b"helper('" + name[:index] + b"'+'" + name[index:] + b"','fixture');"
         assert _scan_in_chunks(content, 1)
 
 
@@ -509,6 +611,8 @@ def _assert_bounded_scanner_state(scanner: _SecretContentScanner) -> None:
     assert isinstance(scanner._php, bool)
     assert isinstance(scanner._php_risk, bool)
     assert isinstance(scanner._detected, bool)
+    assert len(scanner._literal_prefixes) <= filesystem._MAX_LITERAL_PREFIXES
+    assert scanner._literal_prefixes <= filesystem._SECRET_FRAGMENT_PREFIXES
     assert len(scanner._credentials._decoder.getstate()[0]) <= 3
     assert len(scanner._credentials._prefix) <= 12
     assert len(scanner._credentials._url) <= 4
@@ -637,6 +741,10 @@ def _memory_source(
     """Exercise real content methods with deterministic descriptor I/O on any OS."""
     source = filesystem.LinuxFilesystemBackupSource.__new__(filesystem.LinuxFilesystemBackupSource)
     source._root_fd = -1
+    source._policy = None
+    source._policy_bound = None
+    source._policy_identity = None
+    source._fixture_policy = False
     source.limits = filesystem.FilesystemSourceLimits(chunk_bytes=257)
     source._stream_budget = filesystem._CaptureByteBudget(source.limits.max_total_bytes)
     baseline = BaselineEntry(
@@ -672,6 +780,10 @@ def _memory_source(
     target = BackupTarget("tenant", "application", "test", "filesystem://fixture", "target")
     memory = _MemoryFile(payload)
     monkeypatch.setattr(source, "_validate_target", lambda target: None)
+    # This harness isolates raw-content scanning; policy admission is covered
+    # separately by policy/source tests.
+    monkeypatch.setattr(source, "_policy_classification_for", lambda path: "DURABLE_APPLICATION")
+    monkeypatch.setattr(source, "_policy_permits", lambda path: True)
     monkeypatch.setattr(source, "_check_root_identity", lambda: None)
     monkeypatch.setattr(source, "iter_entries", lambda target: iter([entry]))
     monkeypatch.setattr(filesystem, "_open_relative_regular_file", lambda *args: 102)
@@ -808,6 +920,7 @@ def test_forged_safe_classification_cannot_read_metadata_only_config(
     source, target, entry, memory = _memory_source(
         monkeypatch, payload, relative_path="example.xml"
     )
+    monkeypatch.setattr(source, "_policy_permits", lambda path: False)
     metadata = os.fstat(102)
     assert source._classify_metadata("example.xml", metadata).classification is (
         filesystem.FilesystemEntryClass.CONFIG_METADATA_ONLY
@@ -909,6 +1022,7 @@ def _assert_metadata_only_source(
     source, target, entry, memory = _memory_source(
         monkeypatch, payload, relative_path="public" + suffix
     )
+    monkeypatch.setattr(source, "_policy_permits", lambda path: False)
     metadata_entry = source._classify_metadata(entry.relative_path, os.fstat(102))
     assert metadata_entry.classification is filesystem.FilesystemEntryClass.CONFIG_METADATA_ONLY
     monkeypatch.setattr(source, "iter_entries", lambda target: iter([metadata_entry]))

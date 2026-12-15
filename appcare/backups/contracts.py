@@ -33,10 +33,29 @@ _FORBIDDEN_MARKERS = (
 )
 _PATH_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _COMPONENT_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_POLICY_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_POLICY_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
 class BackupBoundaryError(ValueError):
     """A target, destination, or restore path is outside AppCare scope."""
+
+
+def _is_filesystem_reference(value: str) -> bool:
+    """Match the normalized spelling accepted by source-reference validation."""
+    return value.strip().casefold().startswith("filesystem://")
+
+
+def validate_policy_binding(version: str | None, digest: str | None) -> None:
+    if version is None and digest is None:
+        return
+    if (
+        not isinstance(version, str)
+        or _POLICY_VERSION.fullmatch(version) is None
+        or not isinstance(digest, str)
+        or _POLICY_DIGEST.fullmatch(digest) is None
+    ):
+        raise BackupBoundaryError("filesystem policy binding is invalid")
 
 
 def _safe_reference(value: str, *, field: str) -> str:
@@ -223,9 +242,12 @@ class RestoreTarget:
     isolation_id: str
     target_reference: str | None = None
     filesystem: BackupFilesystemBoundary | None = None
+    expected_policy_version: str | None = None
+    expected_policy_digest: str | None = None
 
     def __post_init__(self) -> None:
         _safe_identifier(self.tenant_id, field="restore tenant_id")
+        validate_policy_binding(self.expected_policy_version, self.expected_policy_digest)
         _safe_identifier(self.application_id, field="restore application_id")
         if self.target_reference is not None:
             _safe_reference(self.target_reference, field="restore target_reference")
