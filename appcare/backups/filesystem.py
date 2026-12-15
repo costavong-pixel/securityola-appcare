@@ -374,8 +374,9 @@ class _PhpBase64DecodeScanner:
                 if len(self._alias_name) >= self._MAX_VARIABLE_BYTES:
                     self._alias_name_overflow = True
                     return False
-                normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
-                self._alias_name.append(normalized)
+                # PHP variable names are case-sensitive even though function
+                # names are not; preserve the original variable spelling.
+                self._alias_name.append(byte)
                 return False
             if self._alias_name:
                 self._alias_state = "after_variable"
@@ -400,9 +401,6 @@ class _PhpBase64DecodeScanner:
                 return False
             if self._alias_name_overflow:
                 return True
-            name = bytes(self._alias_name)
-            self._aliases.discard(name)
-            self._maybe_aliases.discard(name)
             self._alias_value.clear()
             self._alias_depth = 0
             self._alias_dynamic = False
@@ -483,8 +481,6 @@ class _PhpBase64DecodeScanner:
                 return False
             if byte == ord(")") and self._alias_depth:
                 self._alias_depth -= 1
-                if self._alias_depth == 0:
-                    self._alias_finalize()
                 return False
             if byte in (ord(";"), ord(",")) and self._alias_depth == 0:
                 self._alias_finalize()
@@ -544,8 +540,10 @@ class _PhpBase64DecodeScanner:
                 self._aliases.add(name)
                 self._maybe_aliases.discard(name)
         else:
-            self._aliases.discard(name)
-            self._maybe_aliases.discard(name)
+            # Do not remove a decoder alias on a later assignment. A static
+            # source scan cannot prove that assignment is unconditional or
+            # that a different spelling refers to the same PHP variable.
+            pass
         self._alias_reset()
 
     @staticmethod
@@ -594,6 +592,27 @@ class _PhpBase64DecodeScanner:
                     decoded.extend((ord("\\"), escaped))
                 else:
                     decoded.append(int(raw[start:index], 16))
+            elif escaped == ord("u") and index < len(raw) and raw[index] == ord("{"):
+                index += 1
+                start = index
+                while (
+                    index < len(raw)
+                    and index - start < 7
+                    and raw[index] in b"0123456789abcdefABCDEF"
+                ):
+                    index += 1
+                if (
+                    index == start
+                    or index - start > 6
+                    or index >= len(raw)
+                    or raw[index] != ord("}")
+                ):
+                    return None
+                codepoint = int(raw[start:index], 16)
+                index += 1
+                if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                    return None
+                decoded.extend(chr(codepoint).encode("utf-8"))
             elif escaped in b"01234567":
                 start = index - 1
                 while index < len(raw) and index - start < 3 and raw[index] in b"01234567":
@@ -672,7 +691,11 @@ class _PhpBase64DecodeScanner:
             if not self._word:
                 self._word_is_variable = self._previous_byte == ord("$")
             if len(self._word) < self._MAX_VARIABLE_BYTES:
-                normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                normalized = (
+                    byte + 0x20
+                    if not self._word_is_variable and ord("A") <= byte <= ord("Z")
+                    else byte
+                )
                 self._word.append(normalized)
             else:
                 self._word_overflow = True
@@ -1853,6 +1876,11 @@ class _NamedCredentialArgumentScanner:
                     self._state = "search"
                     self._token.clear()
                     self._value_nonempty = False
+                elif byte in _PHP_PROPERTY_BYTES or byte == ord("$") or byte >= 128:
+                    # Computed concatenation fragments can be nonempty even
+                    # when no quoted string follows (for example 123 or
+                    # chr(102)); retain that fact for the later name argument.
+                    self._value_nonempty = True
                 continue
 
             if self._state == "value_after":
@@ -3261,9 +3289,23 @@ class _SecretContentScanner:
             output = bytes((int(pending[2:], 16),)) if len(pending) > 2 else bytes(pending)
             pending.clear()
             return output, False
-        if len(pending) == 2 and byte == ord("{"):
+        if pending[1] == ord("u") and len(pending) == 2 and byte == ord("{"):
             pending.append(byte)
             return b"", True
+        if pending[1] == ord("u") and (len(pending) == 2 or pending[2] != ord("{")):
+            if byte in b"0123456789abcdefABCDEF" and len(pending) < 6:
+                pending.append(byte)
+                if len(pending) < 6:
+                    return b"", True
+                try:
+                    output = chr(int(pending[2:], 16)).encode("utf-8")
+                except (ValueError, UnicodeError):
+                    output = bytes(pending)
+                pending.clear()
+                return output, True
+            output = bytes(pending)
+            pending.clear()
+            return output, False
         if len(pending) >= 3 and pending[2] == ord("{"):
             if byte in b"0123456789abcdefABCDEF" and len(pending) < 9:
                 pending.append(byte)

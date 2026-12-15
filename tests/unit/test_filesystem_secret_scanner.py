@@ -130,12 +130,20 @@ _PHP_PARSER_RECENT_REPROS = (
     b"<?php $c->setParameter(value: ('' . 'fixture'), flag: true, name : 'database_password');",
     b"<?php $c->setParameter(value: 'fixture', public: true, name: 'database_password');",
     b"<?php $decode=('base64_decode'); $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode='base64_decode'; $DECODE='public'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode='base64_decode'; if(false) $decode='public'; "
+    b"$x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php $decode='base64_decode'; $decode == 'public'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php $decode='base64'.'_decode'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode=('base64').'_decode'; $x=$decode('cG-Fz-c3-dv-cm-Q9-Zm-l4-dH-Vy-ZQ==');",
     b"<?php $decode /* alias */ = /* alias */ 'base64_decode'; "
     b"$x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php $decode=\"base64\\x5fdecode\"; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode=\"\\u{62}ase64\\u{5f}decode\"; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $c->setParameter(value: ('' . 123), name: 'database_password');",
+    b"<?php $c->setParameter(value: ('' . chr(102)), name: 'database_password');",
     b"<?php $" + b"x" * 130 + b"='base64_decode'; $" + b"x" * 130 + b"('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b'{"p\\u0061ssword"' + b" " * 1024 + b':"fixture-value"}',
 )
 _PHP_PARSER_BYPASS_REPROS = (
     b'{"p\\u0061ssword":"fixture-value"}',
