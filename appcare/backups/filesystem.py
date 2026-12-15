@@ -85,6 +85,15 @@ _IDENTIFIER_BYTES: Final = frozenset(
 _WHITESPACE_BYTES: Final = frozenset(b" \t\r\n\f\v")
 _VALUE_TERMINATORS: Final = frozenset(b"'\"\r\n,})")
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
+_PHP_COMPOUND_ASSIGNMENTS: Final = frozenset(
+    (b".=", b"??=", b"+=", b"-=", b"*=", b"/=", b"%=", b"**=", b"&=", b"|=", b"^=", b"<<=", b">>=")
+)
+_PHP_ASSIGNMENT_PREFIXES: Final = frozenset(
+    operator[:length]
+    for operator in _PHP_COMPOUND_ASSIGNMENTS
+    for length in range(1, len(operator))
+)
+_PHP_ASSIGNMENT_STARTS: Final = frozenset(operator[0] for operator in _PHP_COMPOUND_ASSIGNMENTS)
 
 
 class _CredentialValueScanner:
@@ -225,6 +234,10 @@ class _SecretContentScanner:
         self._call_tail = b""
         self._found = False
         self._assignment_state = 0
+        self._assignment_operator = b""
+        self._assignment_index_depth = 0
+        self._assignment_index_quote: int | None = None
+        self._assignment_index_escape = False
         self._assignment_arrow_possible = False
         self._assignment_php_expression = False
         self._assignment_in_php = False
@@ -241,6 +254,7 @@ class _SecretContentScanner:
         self._assignment_comment_star = False
         self._php_tag_match = 0
         self._quoted_key_state = 0
+        self._quoted_key_operator = b""
         self._quoted_key_quote = 0
         self._quoted_key_token = bytearray()
         self._quoted_key_token_secret = False
@@ -328,16 +342,37 @@ class _SecretContentScanner:
                 self._assignment_in_php = False
                 index += 1
                 continue
+            if self._assignment_state == 2:
+                operator = self._assignment_operator + bytes((byte,))
+                if operator in _PHP_COMPOUND_ASSIGNMENTS:
+                    self._assignment_state = 3
+                    self._assignment_arrow_possible = False
+                    self._assignment_operator = b""
+                elif operator in _PHP_ASSIGNMENT_PREFIXES:
+                    self._assignment_operator = operator
+                else:
+                    self._assignment_state = 0
+                    self._assignment_operator = b""
+                    continue
+                index += 1
+                continue
             if self._assignment_comment:
                 if self._assignment_comment == 1:
                     if byte == ord("*"):
                         self._assignment_comment = 3
                     elif byte == ord("/"):
                         self._assignment_comment = 2
+                    elif byte == ord("=") and self._assignment_state == 1:
+                        # The same slash lookahead distinguishes /= from PHP
+                        # comments without losing a pending credential key.
+                        self._assignment_comment = 0
+                        self._assignment_state = 3
+                        self._assignment_arrow_possible = False
                     else:
                         if self._assignment_state in (3, 5):
                             return True
-                        self._assignment_state = 0
+                        if self._assignment_state != 7:
+                            self._assignment_state = 0
                         self._assignment_comment = 0
                         continue
                 elif self._assignment_comment == 2:
@@ -348,6 +383,30 @@ class _SecretContentScanner:
                     self._assignment_comment_star = False
                 else:
                     self._assignment_comment_star = byte == ord("*")
+                index += 1
+                continue
+            if self._assignment_state == 7:
+                if self._assignment_index_quote is not None:
+                    if self._assignment_index_escape:
+                        self._assignment_index_escape = False
+                    elif byte == ord("\\"):
+                        self._assignment_index_escape = True
+                    elif byte == self._assignment_index_quote:
+                        self._assignment_index_quote = None
+                elif byte in (ord("'"), ord('"')):
+                    self._assignment_index_quote = byte
+                elif byte == ord("/"):
+                    self._assignment_comment = 1
+                elif byte == ord("#"):
+                    self._assignment_comment = 2
+                elif byte == ord("["):
+                    if self._assignment_index_depth == 128:
+                        return True
+                    self._assignment_index_depth += 1
+                elif byte == ord("]"):
+                    self._assignment_index_depth -= 1
+                    if self._assignment_index_depth == 0:
+                        self._assignment_state = 1
                 index += 1
                 continue
             if byte in _WHITESPACE_BYTES:
@@ -390,6 +449,14 @@ class _SecretContentScanner:
                     self._assignment_state = 0
                 else:
                     return True
+            elif self._assignment_state == 1 and byte == ord("["):
+                self._assignment_state = 7
+                self._assignment_index_depth = 1
+                self._assignment_index_quote = None
+                self._assignment_index_escape = False
+            elif self._assignment_state == 1 and byte in _PHP_ASSIGNMENT_STARTS:
+                self._assignment_state = 2
+                self._assignment_operator = bytes((byte,))
             elif self._assignment_state == 1 and byte in (ord(":"), ord("=")):
                 self._assignment_state = 3
                 self._assignment_arrow_possible = byte == ord("=")
@@ -418,7 +485,7 @@ class _SecretContentScanner:
         # Tag-shaped bytes in a pending key or value (including comments) must
         # never clear the expression before its safe terminator. State 6
         # handles a real closing tag after an empty literal itself.
-        if self._assignment_state in (1, 3, 4, 5, 6):
+        if self._assignment_state in (1, 2, 3, 4, 5, 6, 7):
             self._php_tag_match = 0
             self._php_closing = False
             return
@@ -460,6 +527,9 @@ class _SecretContentScanner:
                     continue
                 if byte == ord("/"):
                     self._quoted_key_comment = 2
+                    continue
+                if byte == ord("=") and self._quoted_key_state in (2, 6):
+                    self._quoted_key_state = 3
                     continue
                 if self._quoted_key_state in (3, 5):
                     return True
@@ -521,14 +591,32 @@ class _SecretContentScanner:
                     self._quoted_key_index_depth = 1
                     self._quoted_key_index_quote = None
                     self._quoted_key_index_escape = False
-                elif byte in (ord(":"), ord("=")):
-                    self._quoted_key_state = 3
                 elif byte == ord("/"):
                     self._quoted_key_comment = 1
+                elif byte in _PHP_ASSIGNMENT_STARTS:
+                    self._quoted_key_state = 8
+                    self._quoted_key_operator = bytes((byte,))
+                elif byte in (ord(":"), ord("=")):
+                    self._quoted_key_state = 3
                 elif byte == ord("#"):
                     self._quoted_key_comment = 2
                 else:
                     self._quoted_key_state = 0
+                    if byte in (ord("'"), ord('"')):
+                        self._quoted_key_quote = byte
+                        self._quoted_key_token.clear()
+                        self._quoted_key_token_secret = False
+                        self._quoted_key_state = 1
+            elif self._quoted_key_state == 8:
+                operator = self._quoted_key_operator + bytes((byte,))
+                if operator in _PHP_COMPOUND_ASSIGNMENTS:
+                    self._quoted_key_state = 3
+                    self._quoted_key_operator = b""
+                elif operator in _PHP_ASSIGNMENT_PREFIXES:
+                    self._quoted_key_operator = operator
+                else:
+                    self._quoted_key_state = 0
+                    self._quoted_key_operator = b""
                     if byte in (ord("'"), ord('"')):
                         self._quoted_key_quote = byte
                         self._quoted_key_token.clear()
