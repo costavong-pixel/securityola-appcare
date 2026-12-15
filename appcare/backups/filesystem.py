@@ -134,7 +134,7 @@ _PHP_DYNAMIC_CALL: Final = re.compile(
 )
 _COMPUTED_PROPERTY: Final = re.compile(
     rb"(?:\{\s*(?:\[|/\*|//)|\[\s*[a-z_][a-z0-9_]*\s*\[|"
-    rb"\[[^\]]{0,256}(?:\]\s*:|/\*|[^\]]{256}))",
+    rb"\[[^\]]{0,256}(?:\]\s*:|/\*|//|[^\]]{256}))",
     re.IGNORECASE,
 )
 # A dynamic member may later be written through any operator or after an
