@@ -160,6 +160,8 @@ _SAFE_CONTROLS: tuple[bytes, ...] = (
     b"const item = items[0x10]; const ratio = 1 + 2;",
     b"const nested = [[1], [2]]; const total = 1 + 2;",
     b"config['public'] = 'label'; config[\"other\"] = 'label';",
+    b"config [ 'public' ] = 'label'; items [ 0 ] = 'label';",
+    b"get_config()[0]; (config)['public']; config?.[0]; config /* note */ ['public'];",
     b"https://example.invalid/public",
     b"http://fixture:@host.invalid/",
     b"http://:example@host.invalid/",
@@ -261,6 +263,15 @@ _CONSERVATIVE_PHP = (
 )
 
 _COMPUTED_OTHER = (
+    b"get_config()[key] = 'fixture';",
+    b"config?.[key] = 'fixture';",
+    b"(config)[key] = 'fixture';",
+    b"config /* note */ [key] = 'fixture';",
+    b"config // ...\n [key] = 'fixture';",
+    b"get_config() // ...\n [key] = 'fixture';",
+    b"config?. // ...\n [key] = 'fixture';",
+    b"config[null, key] = 'fixture';",
+    b"config[a, key] = 'fixture';",
     "config[κ] = 'fixture';".encode(),
     "config[kκ] = 'fixture';".encode(),
     b"config[\\u006b] = 'fixture';",
@@ -404,6 +415,19 @@ def test_computed_member_long_gaps_are_excluded_with_bounded_state(prefix: bytes
 
 def test_computed_member_long_line_comment_is_excluded_with_bounded_state() -> None:
     payload = b"config[ //" + b" public " * 10000 + b"\n key] = 'fixture';"
+    scanner = _SecretContentScanner()
+    detected = False
+    for offset in range(0, len(payload), 4093):
+        detected = scanner.feed(payload[offset : offset + 4093]) or detected
+        _assert_bounded_scanner_state(scanner)
+    assert detected or scanner.finish()
+
+
+@pytest.mark.parametrize("opening, closing", [(b"/*", b"*/"), (b"//", b"\n")])
+def test_computed_receiver_long_comment_gap_is_excluded_with_bounded_state(
+    opening: bytes, closing: bytes
+) -> None:
+    payload = b"config " + opening + b" . " * 10000 + closing + b" [key] = 'fixture';"
     scanner = _SecretContentScanner()
     detected = False
     for offset in range(0, len(payload), 4093):

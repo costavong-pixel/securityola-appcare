@@ -137,15 +137,17 @@ _COMPUTED_PROPERTY: Final = re.compile(
     rb"\[[^\]]{0,256}(?:\]\s*:|/\*|//|[^\]]{256}))",
     re.IGNORECASE,
 )
-# A dynamic member may later be written through any operator or after an
-# arbitrarily long comment. Exclude at the bracket rather than waiting for
-# that operator. Short, plain quoted member keys remain readable.
+# After an obvious member receiver, allow only bounded plain quoted keys or
+# numeric indexes. Other member expressions are ambiguous irrespective of use.
+# Defer inspection until the rolling suffix is complete, so a chunk ending in
+# the middle of a safe literal cannot cause a false exclusion.
 _DYNAMIC_MEMBER: Final = re.compile(
-    rb"\[\s*(?:[a-z_$][a-z0-9_$]*\s*(?:\]|[.(+*/?&|=-])|"
-    rb"[a-z_$][a-z0-9_$]*[\x80-\xff\\]|[\x80-\xff\\]|"
-    rb"[0-9][a-z0-9_.]*\s*[+*/%?&|^=!<>(-]|"
-    rb"['\"][^'\"\\\]]{0,256}(?:\\|['\"]\s*(?:\+|/\*|//))|"
-    rb"[(`!~])|(?:\b[a-z_$][a-z0-9_$]*|\])\s*\[\s*[0-9][a-z0-9_.]*\s*,",
+    rb"(?:(?<![a-z0-9_$\x80-\xff])[a-z_$\x80-\xff][a-z0-9_$\x80-\xff]*|"
+    rb"[\]\)]|\?\.|\*/)\s*"
+    rb"\[(?!\s*(?:'[^'\\\]]{0,256}'|\"[^\"\\\]]{0,256}\"|"
+    rb"0x[0-9a-f]+|0o[0-7]+|0b[01]+|[0-9]+)\s*\])|"
+    rb"(?<![a-z0-9_$\x80-\xff])(?!(?:php)\b)[a-z_$\x80-\xff]"
+    rb"[a-z0-9_$\x80-\xff]*\s*//|(?:[\]\)]|\?\.)\s*//",
     re.IGNORECASE,
 )
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
@@ -310,12 +312,13 @@ class _SecretContentScanner:
             or _LONG_SECRET_NAME_PATTERN.search(window)
         )
         self._php |= b"<?" in window
-        self._detected |= bool(_COMPUTED_PROPERTY.search(window) or _DYNAMIC_MEMBER.search(window))
+        self._detected |= bool(_COMPUTED_PROPERTY.search(window))
         self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
         # Defer the rolling suffix until its bounded public-define exception
         # is complete. Mask only its keyword; unsafe values remain visible.
         masked = _PHP_PUBLIC_DEFINE_PATTERN.sub(lambda m: b" " * 6 + m.group()[6:], window)
         stable = len(window) if final else max(0, len(window) - _SCAN_WINDOW_BYTES)
+        self._detected |= any(m.start() < stable for m in _DYNAMIC_MEMBER.finditer(window))
         self._php_risk |= any(m.start() < stable for m in _PHP_RISK_PATTERN.finditer(masked))
         self._php_risk |= any(m.start() < stable for m in _PHP_DYNAMIC_CALL.finditer(masked))
         self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
