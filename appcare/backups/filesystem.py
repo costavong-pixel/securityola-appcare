@@ -179,6 +179,14 @@ _PHP_RISK_PATTERN: Final = re.compile(
     re.IGNORECASE,
 )
 _WHITESPACE_PATTERN: Final = re.compile(rb"\s+")
+# File extensions cannot identify every script or inline-script container.
+# Treat these content markers as ambiguous in any file, including examples and
+# comments; the fixed rolling window handles split chunks without parsing.
+_EXECUTABLE_CONTENT: Final = re.compile(
+    rb"(?:\#\!|<\s*script\b|\bon[a-z0-9_-]{2,64}\s*=|"
+    rb"javascript\s*:|<\?(?:php\b|=|\s|/\*|//|\#)|<%)",
+    re.IGNORECASE,
+)
 # These are bounded ambiguity markers, not a language parser. A long call is
 # excluded before its opening can roll out of the fixed scan window.
 _PHP_DYNAMIC_CALL: Final = re.compile(
@@ -365,6 +373,7 @@ class _SecretContentScanner:
             or _NAMED_VALUE_PATTERN.search(window)
             or _NAMED_COMMENT_PATTERN.search(window)
             or _LONG_SECRET_NAME_PATTERN.search(window)
+            or _EXECUTABLE_CONTENT.search(window)
         )
         self._php |= b"<?" in window
         self._detected |= bool(_COMPUTED_PROPERTY.search(window))

@@ -247,12 +247,21 @@ _AMBIGUOUS_SAFE_PHP = (
     b"<?php uksort($items, 'compare_values');",
 )
 _SAFE_CONTROLS = tuple(content for content in _SAFE_CONTROLS if content not in _AMBIGUOUS_SAFE_PHP)
+_EXECUTABLE_TAG_CONTROLS = tuple(
+    content
+    for content in _SAFE_CONTROLS
+    if any(marker in content.lower() for marker in (b"<?php", b"<? ", b"<?="))
+)
+_SAFE_CONTROLS = tuple(
+    content for content in _SAFE_CONTROLS if content not in _EXECUTABLE_TAG_CONTROLS
+)
 
 # These cases remain covered as deliberate omissions. Secret-named PHP is
 # excluded even for empty values/comparisons; computed brackets are ambiguous
 # without parsing read/write/binding contexts.
 _CONSERVATIVE_PHP = (
     *_AMBIGUOUS_SAFE_PHP,
+    *_EXECUTABLE_TAG_CONTROLS,
     b"<?php $password = ''; $token = \"\";",
     b"<?php $password == 'public'; $password !== 'public';",
     b"<?php if ($password === '') { echo 'public'; }",
@@ -296,6 +305,25 @@ _COMPUTED_OTHER = (
     b"const cfg = { public:1, [keys[index]]: 'fixture' };",
 )
 
+_UNKNOWN_PATH_EXECUTABLES = (
+    (
+        "bin/launcher",
+        b"#!/usr/bin/env node\nReflect.set(config, 'pass'+'word', 'fixture');",
+    ),
+    (
+        "pages/home.custom",
+        b"<script>Reflect.set(config, 'pass'+'word', 'fixture');</script>",
+    ),
+    (
+        "pages/home.html.txt",
+        b"<ScRiPt >Reflect.set(config, 'pass'+'word', 'fixture');</ScRiPt>",
+    ),
+    ("pages/handler.custom", b"<img onerror=\"render('fixture')\">"),
+    ("pages/link.custom", b"<a href='javascript:render()'>public</a>"),
+    ("pages/template.custom", b"<% render('fixture') %>"),
+    ("pages/server.custom", b"<?php echo 'public'; ?>"),
+)
+
 
 def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
     scanner = _SecretContentScanner()
@@ -313,6 +341,7 @@ def _scan_in_chunks(content: bytes, chunk_size: int = 257) -> bool:
         *_AMBIGUOUS_PHP,
         *_CONSERVATIVE_PHP,
         *_COMPUTED_OTHER,
+        *(payload for _, payload in _UNKNOWN_PATH_EXECUTABLES),
     ),
 )
 def test_secret_or_unsupported_source_excludes_at_chunk_boundaries(content: bytes) -> None:
@@ -490,7 +519,7 @@ def _assert_bounded_scanner_state(scanner: _SecretContentScanner) -> None:
 
 def test_state_storage_has_fixed_bounds_for_long_safe_source() -> None:
     scanner = _SecretContentScanner()
-    for content in (b"public " * 10000, b"<?php $public /*" + b" ordinary " * 100000):
+    for content in (b"public " * 10000, b"<?xml $public /*" + b" ordinary " * 100000):
         for offset in range(0, len(content), 4093):
             assert not scanner.feed(content[offset : offset + 4093])
             _assert_bounded_scanner_state(scanner)
@@ -511,7 +540,7 @@ def test_pending_bearer_and_pem_states_remain_bounded() -> None:
 
 def test_finalization_checks_pending_php_risk_before_release() -> None:
     scanner = _SecretContentScanner()
-    assert not scanner.feed(b"<?php register_shutdown_function('define', $names);")
+    assert not scanner.feed(b"<?xml register_shutdown_function('define', $names);")
     assert scanner.finish()
     assert scanner.feed(b"public")
 
@@ -845,6 +874,35 @@ def test_exclusions_release_no_bytes_in_any_source_path(
     assert memory.closed
 
 
+@pytest.mark.parametrize("relative_path,payload", _UNKNOWN_PATH_EXECUTABLES)
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+def test_unknown_path_executable_content_releases_no_bytes(
+    monkeypatch: pytest.MonkeyPatch, relative_path: str, payload: bytes, operation: str
+) -> None:
+    source, target, entry, memory = _memory_source(
+        monkeypatch, payload, relative_path=relative_path
+    )
+    if operation == "capture":
+        source.root = Path("/fixture")
+        source._root_identity = (1, 1)
+        captured = source.capture(target)
+        assert captured.entries[0].classification is filesystem.FilesystemEntryClass.SECRET_EXCLUDED
+        assert captured.entries[0].sha256 is None
+    elif operation == "snapshot":
+        with pytest.raises(filesystem.FilesystemSourceError, match="no safe files"):
+            source.snapshot(target)
+    elif operation == "read":
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            source.read_file(target, entry)
+    else:
+        emitted: list[bytes] = []
+        with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
+            for chunk in source.iter_file_chunks(target, entry):
+                emitted.append(chunk)
+        assert emitted == []
+    assert memory.closed
+
+
 def _assert_metadata_only_source(
     monkeypatch: pytest.MonkeyPatch, suffix: str, operation: str, payload: bytes
 ) -> None:
@@ -990,6 +1048,7 @@ def test_additional_script_capable_paths_are_metadata_only(suffix: str) -> None:
         _SIMPLE_PHP_SECRETS[0],
         b"<?php $cfg[$key] = 'fixture';",
         b"<?php ob_start('base64_decode');",
+        *(payload for _, payload in _UNKNOWN_PATH_EXECUTABLES),
     ),
 )
 def test_late_secret_or_ambiguous_source_is_checked_before_first_stream_byte(
