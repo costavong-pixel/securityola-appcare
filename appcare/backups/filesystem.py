@@ -9,6 +9,8 @@ memory.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import codecs
 import hashlib
 import os
@@ -104,9 +106,28 @@ _SECRET_SERIALIZED_VALUE_PATTERN: Final = re.compile(
     + SECRET_IDENTIFIER_PATTERN_BYTES
     + rb")[\"'];\s*s:\d+:[\"'](?=[^\"'])[^\"']{1,128}"
 )
+_XML_ATTRIBUTE_PATTERN: Final = re.compile(
+    rb"([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
+)
+_BASE64_CANDIDATE_PATTERN: Final = re.compile(
+    rb"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/])"
+)
+_HEX_CANDIDATE_PATTERN: Final = re.compile(rb"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}){8,}(?![0-9a-f])")
 _PHP_LITERAL_CONCAT_PATTERN: Final = re.compile(rb"(['\"])(?:\s*\)\s*\.\s*\(\s*|\s*\.\s*)(['\"])")
 _DEFINE_SECRET_TAIL_BYTES: Final = 128
 _LITERAL_DETECTION_TAIL_BYTES: Final = 512
+
+
+def _decode_ascii_unicode_escapes(content: bytes) -> bytes:
+    return re.sub(
+        rb"(?<!\\)\\u([0-9a-fA-F]{4})",
+        lambda match: (
+            bytes((int(match.group(1), 16),)) if int(match.group(1), 16) < 128 else match.group()
+        ),
+        content,
+    )
+
+
 _IDENTIFIER_BYTES: Final = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
@@ -298,6 +319,11 @@ class _ComputedKeyAssignmentScanner:
         self._destructure_property_name = bytearray()
         self._parse_str_active = False
         self._json_decode_active = False
+        self._parse_str_depth = 0
+        self._json_decode_depth = 0
+        self._parser_first_arg_pending = False
+        self._parser_first_arg_literal_seen = False
+        self._parser_first_arg_group_depth = 0
         self._callable_variable = False
         self._foreach_as_pending = False
         self._foreach_target_active = False
@@ -469,10 +495,57 @@ class _ComputedKeyAssignmentScanner:
         if byte == ord(";"):
             self._parse_str_active = False
             self._json_decode_active = False
+            self._parse_str_depth = 0
+            self._json_decode_depth = 0
+            self._parser_first_arg_pending = False
+            self._parser_first_arg_literal_seen = False
+            self._parser_first_arg_group_depth = 0
         if self._parse_str_active and byte == ord("%"):
             # parse_str URL-decodes its input. Do not allow percent-escaped
             # credential names to bypass the literal recognizer.
             return True
+
+        parser_active = self._parse_str_active or self._json_decode_active
+        if parser_active and self._parser_first_arg_pending:
+            if byte in _WHITESPACE_BYTES or byte in (ord("/"), ord("#")):
+                pass
+            elif byte in (ord("'"), ord('"')):
+                self._parser_first_arg_pending = False
+                self._parser_first_arg_literal_seen = True
+            elif byte == ord("("):
+                self._parser_first_arg_group_depth += 1
+                if self._parser_first_arg_group_depth > 128:
+                    return True
+            elif byte == ord(")") and self._parser_first_arg_group_depth:
+                self._parser_first_arg_group_depth -= 1
+            elif byte == ord(","):
+                if not self._parser_first_arg_literal_seen:
+                    return True
+                self._parser_first_arg_pending = False
+            else:
+                # The first argument must be source-literal data. Variables,
+                # constants, decoder calls, and other expressions can hide a
+                # credential before the shared content recognizer sees it.
+                return True
+        elif parser_active and byte == ord("(") and self._function_word:
+            # Any nested call may rewrite parser input; a decoder allowlist
+            # cannot account for project-specific or aliased transforms.
+            return True
+
+        if parser_active and byte == ord("("):
+            if self._parse_str_active:
+                self._parse_str_depth += 1
+            if self._json_decode_active:
+                self._json_decode_depth += 1
+        elif parser_active and byte == ord(")"):
+            if self._parse_str_active:
+                self._parse_str_depth -= 1
+                if self._parse_str_depth <= 0:
+                    self._parse_str_active = False
+            if self._json_decode_active:
+                self._json_decode_depth -= 1
+                if self._json_decode_depth <= 0:
+                    self._json_decode_active = False
 
         # Destructuring writes can target a secret-named variable without an
         # ordinary assignment token (for example, ``[$password] = $values``).
@@ -574,8 +647,16 @@ class _ComputedKeyAssignmentScanner:
                 return True
             if not self._function_word_overflow and function_word == b"parse_str":
                 self._parse_str_active = True
+                self._parse_str_depth = 1
+                self._parser_first_arg_pending = True
+                self._parser_first_arg_literal_seen = False
+                self._parser_first_arg_group_depth = 0
             if not self._function_word_overflow and function_word == b"json_decode":
                 self._json_decode_active = True
+                self._json_decode_depth = 1
+                self._parser_first_arg_pending = True
+                self._parser_first_arg_literal_seen = False
+                self._parser_first_arg_group_depth = 0
             if (
                 (self._parse_str_active or self._json_decode_active)
                 and not self._function_word_overflow
@@ -630,6 +711,10 @@ class _ComputedKeyAssignmentScanner:
             elif self._use_function_state == 2:
                 normalized_name = token.rsplit(b"\\", 1)[-1]
                 if self._use_function_previous == b"define" and token == b"as":
+                    return True
+                if normalized_name in {b"json_decode", b"parse_str"}:
+                    # A function import can rename a sensitive parser beyond
+                    # the bounded call recognizer's vocabulary.
                     return True
                 self._use_function_previous = normalized_name
         if byte == ord(";"):
@@ -861,13 +946,526 @@ class _ComputedKeyAssignmentScanner:
         return self._advance(byte)
 
 
+@dataclass(slots=True)
+class _ArrayKeyFrame:
+    depth: int
+    closing: int = ord("]")
+    tracks_keys: bool = True
+    dynamic_call: bool = False
+    key_phase: bool = True
+
+
+class _PhpArrayKeyCallScanner:
+    """Reject opaque calls used to compute PHP array literal keys."""
+
+    def __init__(self) -> None:
+        self._delimiters = bytearray()
+        self._frames: list[_ArrayKeyFrame] = []
+        self._identifier = bytearray()
+        self._identifier_overflow = False
+        self._identifier_variable = False
+        self._variable_prefix_pending = False
+        self._previous_variable = False
+        self._previous_expression_close = False
+        self._pending_function_call = False
+        self._pending_array_construct = False
+        self._call_scopes: list[tuple[int, bool] | None] = []
+        self._pending_call_accessor: tuple[int, bool] | None = None
+        self._quote: int | None = None
+        self._escape = False
+        self._comment = 0
+        self._comment_star = False
+        self._slash_pending = False
+        self._equals_depth: int | None = None
+
+    def feed(self, chunk: bytes) -> bool:
+        for byte in chunk:
+            if self._comment == 1:
+                self._comment = 0
+                if byte == ord("*"):
+                    self._comment = 2
+                    self._comment_star = False
+                    continue
+                if byte == ord("/"):
+                    self._comment = 3
+                    continue
+            elif self._comment == 2:
+                if self._comment_star and byte == ord("/"):
+                    self._comment = 0
+                    self._comment_star = False
+                else:
+                    self._comment_star = byte == ord("*")
+                continue
+            elif self._comment == 3:
+                if byte in (ord("\r"), ord("\n")):
+                    self._comment = 0
+                continue
+
+            if self._quote is not None:
+                if self._escape:
+                    self._escape = False
+                elif byte == ord("\\"):
+                    self._escape = True
+                elif byte == self._quote:
+                    self._quote = None
+                continue
+
+            if self._slash_pending:
+                self._slash_pending = False
+                if byte in (ord("/"), ord("*")):
+                    if self._identifier:
+                        self._previous_variable = self._identifier_variable
+                        self._previous_expression_close = False
+                    self._pending_array_construct |= (
+                        bytes(self._identifier) == b"array" and not self._identifier_overflow
+                    )
+                    self._comment = 3 if byte == ord("/") else 2
+                    self._comment_star = False
+                    self._identifier.clear()
+                    self._identifier_overflow = False
+                    continue
+
+            if self._pending_call_accessor is not None and byte not in _WHITESPACE_BYTES:
+                if byte == ord("["):
+                    frame_index, prior_dynamic = self._pending_call_accessor
+                    if frame_index < len(self._frames) and self._frames[frame_index].key_phase:
+                        self._frames[frame_index].dynamic_call = prior_dynamic
+                    self._pending_call_accessor = None
+                elif byte not in (ord("-"), ord(">"), ord("{"), ord(")")):
+                    self._pending_call_accessor = None
+                elif byte == ord("{"):
+                    frame_index, prior_dynamic = self._pending_call_accessor
+                    if frame_index < len(self._frames) and self._frames[frame_index].key_phase:
+                        self._frames[frame_index].dynamic_call = prior_dynamic
+                    self._pending_call_accessor = None
+
+            if byte == ord("/"):
+                self._slash_pending = True
+                self._pending_function_call |= bool(self._identifier)
+                if self._identifier:
+                    self._previous_variable = self._identifier_variable
+                    self._previous_expression_close = False
+                self._finish_identifier()
+                continue
+            if byte == ord("#"):
+                self._comment = 3
+                self._pending_function_call |= bool(self._identifier)
+                if self._identifier:
+                    self._previous_variable = self._identifier_variable
+                    self._previous_expression_close = False
+                self._pending_array_construct |= (
+                    bytes(self._identifier) == b"array" and not self._identifier_overflow
+                )
+                self._finish_identifier()
+                continue
+            if byte == ord("$"):
+                self._finish_identifier()
+                self._identifier_variable = False
+                self._variable_prefix_pending = True
+                self._previous_variable = False
+                self._previous_expression_close = False
+                self._pending_function_call = False
+                self._pending_array_construct = False
+                continue
+            if byte in (ord("'"), ord('"'), ord("`")):
+                self._finish_identifier()
+                self._pending_function_call = False
+                self._pending_array_construct = False
+                self._quote = byte
+                self._escape = False
+                continue
+
+            if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+                self._pending_function_call = False
+                self._pending_array_construct = False
+                if not self._identifier:
+                    self._identifier_variable = self._variable_prefix_pending
+                self._variable_prefix_pending = False
+                if len(self._identifier) < 64:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._identifier.append(normalized)
+                else:
+                    self._identifier_overflow = True
+                self._equals_depth = None
+                continue
+
+            token = bytes(self._identifier)
+            overflow = self._identifier_overflow
+            identifier_variable = self._identifier_variable
+            self._identifier.clear()
+            self._identifier_overflow = False
+            self._identifier_variable = False
+
+            if byte in _WHITESPACE_BYTES:
+                self._pending_function_call |= bool(token)
+                self._pending_array_construct |= token == b"array" and not overflow
+                if token:
+                    self._previous_variable = identifier_variable
+                    self._previous_expression_close = False
+                self._equals_depth = None
+                continue
+            if byte == ord("("):
+                array_construct = (
+                    token == b"array" and not overflow
+                ) or self._pending_array_construct
+                call_scope: tuple[int, bool] | None = None
+                if (
+                    self._frames
+                    and self._frames[-1].tracks_keys
+                    and self._frames[-1].key_phase
+                    and (token or self._pending_function_call)
+                ):
+                    call_scope = (len(self._frames) - 1, self._frames[-1].dynamic_call)
+                    self._frames[-1].dynamic_call = True
+                self._pending_function_call = False
+                self._pending_array_construct = False
+                self._previous_variable = False
+                self._previous_expression_close = False
+                if len(self._delimiters) >= 128:
+                    return True
+                if array_construct:
+                    if len(self._frames) >= 128:
+                        return True
+                    self._frames.append(
+                        _ArrayKeyFrame(depth=len(self._delimiters), closing=ord(")"))
+                    )
+                self._delimiters.append(ord(")"))
+                self._call_scopes.append(call_scope)
+                self._equals_depth = None
+                continue
+            self._pending_function_call = False
+            self._pending_array_construct = False
+            if byte == ord("["):
+                if len(self._delimiters) >= 128 or len(self._frames) >= 128:
+                    return True
+                offset_access = (
+                    identifier_variable
+                    or self._previous_variable
+                    or self._previous_expression_close
+                )
+                self._frames.append(
+                    _ArrayKeyFrame(
+                        depth=len(self._delimiters),
+                        tracks_keys=not offset_access,
+                    )
+                )
+                self._delimiters.append(ord("]"))
+                self._previous_variable = False
+                self._previous_expression_close = False
+                self._equals_depth = None
+                continue
+            if byte == ord("{"):
+                if len(self._delimiters) >= 128 or len(self._frames) >= 128:
+                    return True
+                self._frames.append(
+                    _ArrayKeyFrame(
+                        depth=len(self._delimiters),
+                        closing=ord("}"),
+                        tracks_keys=False,
+                    )
+                )
+                self._delimiters.append(ord("}"))
+                self._equals_depth = None
+                continue
+            if byte in (ord(")"), ord("]"), ord("}")):
+                if self._delimiters and self._delimiters[-1] == byte:
+                    if byte == ord(")") and self._call_scopes:
+                        call_scope = self._call_scopes[-1]
+                        if call_scope is not None:
+                            self._pending_call_accessor = call_scope
+                    if byte == ord(")") and self._call_scopes:
+                        self._call_scopes.pop()
+                    if self._frames:
+                        frame = self._frames[-1]
+                        if frame.depth == len(self._delimiters) - 1 and frame.closing == byte:
+                            self._frames.pop()
+                            if (
+                                frame.tracks_keys
+                                and self._frames
+                                and self._frames[-1].tracks_keys
+                                and frame.dynamic_call
+                                and self._frames[-1].key_phase
+                            ):
+                                self._frames[-1].dynamic_call = True
+                    self._delimiters.pop()
+                self._previous_variable = False
+                self._previous_expression_close = True
+                self._equals_depth = None
+                continue
+
+            if byte == ord("="):
+                self._pending_call_accessor = None
+                self._previous_variable = False
+                self._previous_expression_close = False
+                self._equals_depth = len(self._delimiters)
+                continue
+            if byte == ord(">") and self._equals_depth == len(self._delimiters):
+                if self._frames:
+                    frame = self._frames[-1]
+                    if (
+                        frame.tracks_keys
+                        and frame.depth == len(self._delimiters) - 1
+                        and frame.key_phase
+                    ):
+                        if frame.dynamic_call:
+                            return True
+                        frame.key_phase = False
+                        frame.dynamic_call = False
+                self._equals_depth = None
+                self._previous_variable = False
+                self._previous_expression_close = False
+                continue
+            if byte == ord(",") and self._frames:
+                frame = self._frames[-1]
+                if frame.tracks_keys and frame.depth == len(self._delimiters) - 1:
+                    frame.key_phase = True
+                    frame.dynamic_call = False
+            self._previous_variable = False
+            self._previous_expression_close = False
+            self._equals_depth = None
+            if overflow:
+                self._identifier_overflow = False
+        return False
+
+    def _finish_identifier(self) -> None:
+        self._identifier.clear()
+        self._identifier_overflow = False
+        self._identifier_variable = False
+        self._variable_prefix_pending = False
+
+
+class _NamedCredentialArgumentScanner:
+    """Find credential names following nonempty PHP ``value:`` arguments."""
+
+    def __init__(self) -> None:
+        self._state = "search"
+        self._token = bytearray()
+        self._name_value = bytearray()
+        self._value_nonempty = False
+        self._depth = bytearray()
+        self._quote: int | None = None
+        self._quote_return_state = "search"
+        self._escape = False
+        self._comment = 0
+        self._comment_star = False
+        self._slash_pending = False
+
+    def feed(self, chunk: bytes) -> bool:
+        for byte in chunk:
+            if self._comment == 1:
+                if byte in (ord("\r"), ord("\n")):
+                    self._comment = 0
+                else:
+                    continue
+            elif self._comment == 2:
+                if self._comment_star and byte == ord("/"):
+                    self._comment = 0
+                    self._comment_star = False
+                else:
+                    self._comment_star = byte == ord("*")
+                continue
+
+            if self._slash_pending:
+                self._slash_pending = False
+                if byte == ord("/"):
+                    self._comment = 1
+                    continue
+                if byte == ord("*"):
+                    self._comment = 2
+                    self._comment_star = False
+                    continue
+            if byte == ord("/"):
+                self._slash_pending = True
+                continue
+            if byte == ord("#"):
+                self._comment = 1
+                continue
+
+            if self._quote is not None:
+                if self._escape:
+                    self._escape = False
+                elif byte == ord("\\"):
+                    self._escape = True
+                elif byte == self._quote:
+                    self._quote = None
+                    if self._state == "value_string":
+                        self._state = "value_after"
+                    elif self._state == "name_string":
+                        self._state = "search"
+                        self._token.clear()
+                        self._name_value.clear()
+                elif self._state == "value_string":
+                    self._value_nonempty = True
+                elif self._state == "name_string":
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._name_value.append(normalized)
+                    del self._name_value[:-_DEFINE_SECRET_TAIL_BYTES]
+                    if self._value_nonempty and _SECRET_KEY_FRAGMENT_PATTERN.search(
+                        self._name_value
+                    ):
+                        return True
+                continue
+
+            if self._state == "search":
+                if byte in _PHP_PROPERTY_BYTES:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    if len(self._token) < 16:
+                        self._token.append(normalized)
+                    continue
+                if self._token == b"value":
+                    self._state = "after_value_word"
+                self._token.clear()
+                if self._state == "search":
+                    continue
+
+            if self._state == "after_value_word":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord(":"):
+                    self._state = "value_start"
+                    self._value_nonempty = False
+                    self._depth.clear()
+                    continue
+                self._state = "search"
+                if byte in _PHP_PROPERTY_BYTES:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._token.append(normalized)
+                continue
+
+            if self._state == "value_start":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord("("):
+                    if len(self._depth) >= 128:
+                        return True
+                    self._depth.append(ord(")"))
+                    continue
+                if byte == ord(","):
+                    self._state = "search"
+                    continue
+                if byte == ord(")") and self._depth and self._depth[-1] == byte:
+                    self._depth.pop()
+                    continue
+                if byte in (ord("'"), ord('"')):
+                    self._quote = byte
+                    self._escape = False
+                    self._state = "value_string"
+                    continue
+                self._value_nonempty = True
+                self._state = "value_expr"
+
+            if self._state == "value_string":
+                continue
+
+            if self._state == "value_expr":
+                if byte in (ord("'"), ord('"')):
+                    self._quote = byte
+                    self._escape = False
+                    self._quote_return_state = "value_expr"
+                    continue
+                if byte in (ord("("), ord("["), ord("{")):
+                    if len(self._depth) >= 128:
+                        return True
+                    self._depth.append(
+                        {ord("("): ord(")"), ord("["): ord("]"), ord("{"): ord("}")}[byte]
+                    )
+                    continue
+                if byte in (ord(")"), ord("]"), ord("}")) and self._depth:
+                    if byte == self._depth[-1]:
+                        self._depth.pop()
+                    continue
+                if byte == ord(",") and not self._depth:
+                    self._state = "name_gap"
+                    self._token.clear()
+                    continue
+                if byte == ord(";") and not self._depth:
+                    self._state = "search"
+                    self._token.clear()
+                    self._value_nonempty = False
+                continue
+
+            if self._state == "value_after":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord(")") and self._depth and self._depth[-1] == byte:
+                    self._depth.pop()
+                    continue
+                if byte == ord(",") and not self._depth:
+                    self._state = "name_gap"
+                    self._token.clear()
+                    continue
+                if byte in (ord("'"), ord('"')):
+                    self._quote = byte
+                    self._escape = False
+                    self._state = "value_expr"
+                    continue
+                self._state = "value_expr"
+                # Reprocess this byte as part of an expression.
+                if byte in (ord("("), ord("["), ord("{")):
+                    self._depth.append(
+                        {ord("("): ord(")"), ord("["): ord("]"), ord("{"): ord("}")}[byte]
+                    )
+                continue
+
+            if self._state == "name_gap":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte in _PHP_PROPERTY_BYTES:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._token.append(normalized)
+                    self._state = "name_token"
+                    continue
+                self._state = "search"
+                self._token.clear()
+                continue
+
+            if self._state == "name_token":
+                if byte in _PHP_PROPERTY_BYTES:
+                    if len(self._token) < 16:
+                        normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                        self._token.append(normalized)
+                    continue
+                if self._token == b"name" and byte == ord(":"):
+                    self._state = "name_value_start"
+                    self._name_value.clear()
+                    self._depth.clear()
+                else:
+                    self._state = "search"
+                    self._token.clear()
+                continue
+
+            if self._state == "name_value_start":
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte == ord("("):
+                    if len(self._depth) >= 128:
+                        return True
+                    self._depth.append(ord(")"))
+                    continue
+                if byte == ord(")") and self._depth and self._depth[-1] == byte:
+                    self._depth.pop()
+                    continue
+                if byte in (ord("'"), ord('"')):
+                    self._quote = byte
+                    self._escape = False
+                    self._state = "name_string"
+                    continue
+                if self._value_nonempty:
+                    return True
+                self._state = "search"
+                self._token.clear()
+        return False
+
+
 class _XmlSecretValueScanner:
-    """Fail closed on non-empty XML elements with credential-like tag names."""
+    """Fail closed on credential-like XML elements and attribute mappings."""
 
     def __init__(self) -> None:
         self._state = "text"
         self._tag_name = bytearray()
+        self._tag_buffer = bytearray()
         self._tag_name_secret = False
+        self._tag_content_secret = False
         self._tag_closing = False
         self._tag_quote: int | None = None
         self._tag_attribute_bytes = 0
@@ -879,11 +1477,23 @@ class _XmlSecretValueScanner:
 
     def feed(self, chunk: bytes) -> bool:
         for byte in chunk:
+            if self._state in {
+                "tag_start",
+                "tag_name",
+                "secret_attributes",
+                "secret_self_close",
+                "generic_tag",
+            } and byte != ord(">"):
+                if len(self._tag_buffer) >= 4096:
+                    return True
+                self._tag_buffer.append(byte)
             if self._state == "text":
                 if byte == ord("<"):
                     self._state = "tag_start"
                     self._tag_name.clear()
+                    self._tag_buffer.clear()
                     self._tag_name_secret = False
+                    self._tag_content_secret = False
                     self._tag_closing = False
                     self._tag_quote = None
             elif self._state == "tag_start":
@@ -894,8 +1504,11 @@ class _XmlSecretValueScanner:
                     self._state = "declaration_start"
                     self._bang_prefix.clear()
                 elif byte == ord("?"):
-                    self._state = "processing_instruction"
-                    self._skip_tail.clear()
+                    # Do not let a PHP opening tag hide XML literals later in
+                    # the PHP source. Resuming at text also remains safe for
+                    # ordinary XML processing instructions.
+                    self._state = "text"
+                    self._tag_buffer.clear()
                 elif byte in _WHITESPACE_BYTES:
                     continue
                 elif byte in _PHP_PROPERTY_BYTES or byte in b":." or byte >= 128:
@@ -912,7 +1525,9 @@ class _XmlSecretValueScanner:
                 if self._tag_name_secret and not self._tag_closing:
                     self._active_name = bytes(self._tag_name)
                     if byte == ord(">"):
-                        self._state = "secret_value"
+                        if self._finish_xml_open_tag():
+                            return True
+                        self._state = "secret_value" if self._tag_content_secret else "text"
                     elif byte in _WHITESPACE_BYTES:
                         self._state = "secret_attributes"
                         self._tag_attribute_bytes = 0
@@ -923,7 +1538,9 @@ class _XmlSecretValueScanner:
                         self._state = "generic_tag"
                         self._tag_quote = None
                 elif byte == ord(">"):
-                    self._state = "text"
+                    if self._finish_xml_open_tag():
+                        return True
+                    self._state = "secret_value" if self._tag_content_secret else "text"
                 else:
                     self._state = "generic_tag"
                     self._tag_quote = byte if byte in (ord("'"), ord('"')) else None
@@ -937,12 +1554,17 @@ class _XmlSecretValueScanner:
                 elif byte in (ord("'"), ord('"')):
                     self._tag_quote = byte
                 elif byte == ord(">"):
-                    self._state = "secret_value"
+                    if self._finish_xml_open_tag():
+                        return True
+                    self._state = "secret_value" if self._tag_content_secret else "text"
                 elif byte == ord("/"):
                     self._state = "secret_self_close"
             elif self._state == "secret_self_close":
                 if byte == ord(">"):
+                    if self._finish_xml_open_tag(self_closing=True):
+                        return True
                     self._active_name = b""
+                    self._tag_content_secret = False
                     self._state = "text"
                 elif byte not in _WHITESPACE_BYTES:
                     return True
@@ -953,7 +1575,9 @@ class _XmlSecretValueScanner:
                 elif byte in (ord("'"), ord('"')):
                     self._tag_quote = byte
                 elif byte == ord(">"):
-                    self._state = "text"
+                    if self._finish_xml_open_tag():
+                        return True
+                    self._state = "secret_value" if self._tag_content_secret else "text"
             elif self._state == "secret_value":
                 if byte in _WHITESPACE_BYTES:
                     continue
@@ -1012,13 +1636,53 @@ class _XmlSecretValueScanner:
 
     def _append_xml_tag_name(self, byte: int) -> bool:
         if len(self._tag_name) >= 256:
-            return self._tag_name_secret
+            return True
         normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
         self._tag_name.append(normalized)
         self._tag_name_secret |= bool(_SECRET_KEY_FRAGMENT_PATTERN.search(self._tag_name))
-        # A pathological credential-like tag name is not retained or allowed
-        # to escape the bounded parser.
-        return len(self._tag_name) == 256 and self._tag_name_secret
+        # Tag names have no credential-safe maximum suffix. Refuse to retain
+        # or classify any name that exceeds this bounded parsing limit.
+        return len(self._tag_name) == 256
+
+    def _finish_xml_open_tag(self, *, self_closing: bool = False) -> bool:
+        if self._tag_closing:
+            self._tag_content_secret = False
+            return False
+        raw = bytes(self._tag_buffer)
+        if raw.startswith(b"/"):
+            return False
+        if raw.rstrip().endswith(b"/"):
+            self_closing = True
+        attributes: list[tuple[bytes, bytes]] = []
+        name_end = len(self._tag_name)
+        for match in _XML_ATTRIBUTE_PATTERN.finditer(raw[name_end:]):
+            name = match.group(1).lower()
+            value = match.group(2) if match.group(2) is not None else match.group(3)
+            attributes.append((name, value or b""))
+
+        if any(
+            _SECRET_KEY_FRAGMENT_PATTERN.search(name) and value.strip()
+            for name, value in attributes
+        ):
+            return True
+        secret_named_key = any(
+            name in {b"key", b"name"}
+            and (b"&" in value or bool(_SECRET_KEY_FRAGMENT_PATTERN.search(value)))
+            for name, value in attributes
+        )
+        if secret_named_key and any(
+            name == b"value" and value.strip() for name, value in attributes
+        ):
+            return True
+        if self._tag_name_secret and any(value.strip() for _, value in attributes):
+            return True
+
+        self._tag_content_secret = self._tag_name_secret or secret_named_key
+        if self._tag_content_secret:
+            self._active_name = bytes(self._tag_name)
+        elif self_closing:
+            self._active_name = b""
+        return False
 
 
 class _SecretContentScanner:
@@ -1031,6 +1695,8 @@ class _SecretContentScanner:
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
         self._xml_secrets = _XmlSecretValueScanner()
+        self._array_key_calls = _PhpArrayKeyCallScanner()
+        self._named_arguments = _NamedCredentialArgumentScanner()
         self._computed_keys = _ComputedKeyAssignmentScanner()
         self._source_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._found = False
@@ -1099,6 +1765,12 @@ class _SecretContentScanner:
         if self._xml_secrets.feed(source):
             self._found = True
             return True
+        if self._array_key_calls.feed(source):
+            self._found = True
+            return True
+        if self._named_arguments.feed(source):
+            self._found = True
+            return True
         self._found = (
             self._computed_keys.feed(source)
             or self._scan_assignments(source)
@@ -1120,20 +1792,88 @@ class _SecretContentScanner:
         window = bytes(self._literal_detection_tail) + chunk
         self._literal_detection_php_seen |= b"<?" in window
         if not self._literal_detection_php_seen:
+            if b"\\u" in window:
+                unicode_escaped = _decode_ascii_unicode_escapes(window)
+                if any(
+                    pattern.search(unicode_escaped)
+                    for pattern in (
+                        _SECRET_KEY_VALUE_PATTERN,
+                        _SECRET_JSON_VALUE_PATTERN,
+                        _SECRET_ARGUMENT_VALUE_PATTERN,
+                        _SECRET_NAMED_ARGUMENT_VALUE_PATTERN,
+                        _SECRET_ARROW_VALUE_PATTERN,
+                        _SECRET_SERIALIZED_VALUE_PATTERN,
+                    )
+                ):
+                    return True
             self._literal_detection_tail = bytearray(window[-_LITERAL_DETECTION_TAIL_BYTES:])
             return False
         joined = _PHP_LITERAL_CONCAT_PATTERN.sub(b"", window)
         self._literal_detection_tail = bytearray(window[-_LITERAL_DETECTION_TAIL_BYTES:])
-        if _SECRET_KEY_FRAGMENT_PATTERN.search(joined) is None:
-            return False
-        return bool(
-            _SECRET_KEY_VALUE_PATTERN.search(joined)
-            or _SECRET_JSON_VALUE_PATTERN.search(joined)
-            or _SECRET_ARGUMENT_VALUE_PATTERN.search(joined)
-            or _SECRET_NAMED_ARGUMENT_VALUE_PATTERN.search(joined)
-            or _SECRET_ARROW_VALUE_PATTERN.search(joined)
-            or _SECRET_SERIALIZED_VALUE_PATTERN.search(joined)
+        if any(
+            pattern.search(joined)
+            for pattern in (
+                _SECRET_KEY_VALUE_PATTERN,
+                _SECRET_JSON_VALUE_PATTERN,
+                _SECRET_ARGUMENT_VALUE_PATTERN,
+                _SECRET_NAMED_ARGUMENT_VALUE_PATTERN,
+                _SECRET_ARROW_VALUE_PATTERN,
+                _SECRET_SERIALIZED_VALUE_PATTERN,
+            )
+        ):
+            return True
+        return self._contains_transformed_secret_value(joined)
+
+    @staticmethod
+    def _contains_transformed_secret_value(content: bytes) -> bool:
+        """Check common source encodings without trusting PHP call names."""
+
+        def contains_secret(data: bytes) -> bool:
+            return any(
+                pattern.search(data)
+                for pattern in (
+                    _SECRET_KEY_VALUE_PATTERN,
+                    _SECRET_JSON_VALUE_PATTERN,
+                    _SECRET_ARGUMENT_VALUE_PATTERN,
+                    _SECRET_NAMED_ARGUMENT_VALUE_PATTERN,
+                    _SECRET_ARROW_VALUE_PATTERN,
+                    _SECRET_SERIALIZED_VALUE_PATTERN,
+                )
+            )
+
+        unicode_escaped = _decode_ascii_unicode_escapes(content)
+        if contains_secret(unicode_escaped):
+            return True
+
+        percent_decoded = re.sub(
+            rb"%([0-9a-fA-F]{2})",
+            lambda match: bytes((int(match.group(1), 16),)),
+            content,
         )
+        if contains_secret(percent_decoded):
+            return True
+        if contains_secret(content[::-1]):
+            return True
+        rot13 = codecs.decode(content.decode("latin-1"), "rot_13").encode("latin-1")
+        if contains_secret(rot13):
+            return True
+
+        for match in _BASE64_CANDIDATE_PATTERN.finditer(content):
+            candidate = match.group()
+            try:
+                decoded = base64.b64decode(candidate, validate=True)
+            except (ValueError, binascii.Error):
+                continue
+            if contains_secret(decoded):
+                return True
+        for match in _HEX_CANDIDATE_PATTERN.finditer(content):
+            try:
+                decoded = bytes.fromhex(match.group().decode("ascii"))
+            except ValueError:
+                continue
+            if contains_secret(decoded):
+                return True
+        return False
 
     def _scan_assignments(self, chunk: bytes) -> bool:
         index = 0
@@ -2469,6 +3209,8 @@ class LinuxFilesystemBackupSource:
             or entry.classification is not FilesystemEntryClass.SAFE_FILE
             or baseline.classification != "included"
             or baseline.sha256 is None
+            or _is_secret_path(entry.relative_path)
+            or _is_config_path(entry.relative_path)
         ):
             raise FilesystemSourceError("filesystem entry is not readable")
         if entry.sha256 is not None and entry.sha256 != baseline.sha256:

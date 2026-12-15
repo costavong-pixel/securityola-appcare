@@ -871,11 +871,120 @@ class FilesystemImmutableVault:
             FilesystemImmutableVault._sync_private_file(descriptor, name)
         os.fsync(descriptor)
 
+    @staticmethod
+    def _unlink_stale_stage_file(directory: int, name: str) -> None:
+        before = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_uid != os.geteuid()
+            or before.st_mode & 0o077
+        ):
+            raise VaultError("unsafe abandoned vault stage file")
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        try:
+            opened = os.fstat(descriptor)
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_nlink != 1
+                or opened.st_uid != os.geteuid()
+                or opened.st_mode & 0o077
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                raise VaultError("abandoned vault stage file changed during cleanup")
+        finally:
+            os.close(descriptor)
+        os.unlink(name, dir_fd=directory)
+
+    def _reap_abandoned_stages(self, staging: int) -> None:
+        """Remove only recognized private stages while the vault lock is held."""
+
+        changed = False
+        for name in sorted(os.listdir(staging)):
+            if (
+                not name.startswith("put-")
+                or len(name) != 36
+                or any(byte not in "0123456789abcdef" for byte in name[4:])
+            ):
+                continue
+            before = os.stat(name, dir_fd=staging, follow_symlinks=False)
+            if not stat.S_ISDIR(before.st_mode):
+                raise VaultError("abandoned vault stage is not a directory")
+            stage = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=staging,
+            )
+            try:
+                opened = os.fstat(stage)
+                current = os.stat(name, dir_fd=staging, follow_symlinks=False)
+                if (
+                    opened.st_uid != os.geteuid()
+                    or opened.st_mode & 0o077
+                    or not stat.S_ISDIR(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                    or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+                ):
+                    raise VaultError("abandoned vault stage changed during cleanup")
+                children = set(os.listdir(stage))
+                allowed_stage_files = {"marker.json", "reservation.json", "deletion.json"}
+                if not children <= (allowed_stage_files | {"snapshot"}):
+                    raise VaultError("abandoned vault stage contains unexpected entries")
+                if "snapshot" in children:
+                    snapshot_info = os.stat("snapshot", dir_fd=stage, follow_symlinks=False)
+                    if not stat.S_ISDIR(snapshot_info.st_mode):
+                        raise VaultError("abandoned vault snapshot is not a directory")
+                    snapshot = os.open(
+                        "snapshot",
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=stage,
+                    )
+                    try:
+                        opened_snapshot = os.fstat(snapshot)
+                        current_snapshot = os.stat("snapshot", dir_fd=stage, follow_symlinks=False)
+                        if (
+                            opened_snapshot.st_uid != os.geteuid()
+                            or opened_snapshot.st_mode & 0o077
+                            or not stat.S_ISDIR(opened_snapshot.st_mode)
+                            or (opened_snapshot.st_dev, opened_snapshot.st_ino)
+                            != (snapshot_info.st_dev, snapshot_info.st_ino)
+                            or (current_snapshot.st_dev, current_snapshot.st_ino)
+                            != (snapshot_info.st_dev, snapshot_info.st_ino)
+                        ):
+                            raise VaultError("abandoned vault snapshot changed during cleanup")
+                        snapshot_files = set(os.listdir(snapshot))
+                        if not snapshot_files <= self._SNAPSHOT_FILES:
+                            raise VaultError("abandoned vault snapshot contains unexpected entries")
+                        for child in sorted(snapshot_files):
+                            self._unlink_stale_stage_file(snapshot, child)
+                    finally:
+                        os.close(snapshot)
+                    os.rmdir("snapshot", dir_fd=stage)
+                for child in sorted(children & allowed_stage_files):
+                    self._unlink_stale_stage_file(stage, child)
+            finally:
+                os.close(stage)
+            current = os.stat(name, dir_fd=staging, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+                raise VaultError("abandoned vault stage was replaced during cleanup")
+            os.rmdir(name, dir_fd=staging)
+            changed = True
+        if changed:
+            os.fsync(staging)
+
     @contextmanager
     def _stage(self, root: int) -> Iterator[int]:
-        # Abandoned stages are ignored forever; no age-based deletion can
-        # accidentally collect another writer's active work.
         with _directory_descriptor(root, ("staging",), create=True) as staging:
+            # Every stage writer holds the root flock. Any UUID-named stage
+            # already present here is therefore abandoned, while arbitrary
+            # names and unsafe entries remain untouched and fail closed.
+            self._reap_abandoned_stages(staging)
             name = "put-" + uuid.uuid4().hex
             os.mkdir(name, 0o700, dir_fd=staging)
             with _directory_descriptor(staging, (name,)) as stage:

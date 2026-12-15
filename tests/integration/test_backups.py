@@ -1092,6 +1092,42 @@ def test_vault_abandoned_stage_and_missing_atomic_primitive(
     assert sentinel.read_bytes() == b"synthetic active state"
 
 
+@_LINUX_VAULT
+def test_vault_reaps_private_uuid_named_crash_abandoned_stage(tmp_path: Path) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    stale = boundary.backup_root / "staging" / ("put-" + "a" * 32)
+    snapshot = stale / "snapshot"
+    snapshot.mkdir(mode=0o700, parents=True)
+    partial = snapshot / "manifest.json"
+    partial.write_bytes(b"synthetic interrupted manifest")
+    partial.chmod(0o600)
+
+    artifact = _fixture_artifact()
+    vault.put(artifact, idempotency_key="fixture")
+
+    assert not stale.exists()
+    assert vault.get("backup-beta04-1", **_VAULT_SCOPE) == artifact
+
+
+@_LINUX_VAULT
+def test_vault_does_not_follow_symlink_abandoned_stage(tmp_path: Path) -> None:
+    boundary = BackupFilesystemBoundary.for_test(tmp_path / "vault")
+    vault = FilesystemImmutableVault(boundary, _destination())
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    sentinel = outside / "owned-by-another-writer"
+    sentinel.write_bytes(b"synthetic external state")
+    stale = boundary.backup_root / "staging" / ("put-" + "b" * 32)
+    stale.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(VaultError, match="not a directory"):
+        vault.put(_fixture_artifact(), idempotency_key="fixture")
+
+    assert stale.is_symlink()
+    assert sentinel.read_bytes() == b"synthetic external state"
+
+
 def _process_put(root: Path, artifact: BackupArtifact, key: str = "fixture") -> str:
     vault = FilesystemImmutableVault(BackupFilesystemBoundary.for_test(root), _destination())
     try:
