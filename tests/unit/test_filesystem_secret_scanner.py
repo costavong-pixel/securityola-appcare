@@ -176,6 +176,12 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php parse_str(str_rot13('cnffjbeq=svkgher'), $cfg);",
     b"<?php $suffix='ssword=fixture'; parse_str('pa'.$suffix,$cfg);",
     b"<?php $decoded=base64_decode('cGFzc3dvcmQ9Zml4dHVyZQ');",
+    b"<?php $decoded=base64_decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decoded=base64_decode('aHR0cHM6Ly9maXh0dXJlOmV4YW1wbGVAaG9zdC5pbnZhbGlkLw==');",
+    b"<?php $decoded=base64_decode('Z2hwX2FhYWFhYWFhYWFhYWFhYWFhYWFh');",
+    b"<?php $decoded=base64_decode('YWFhYWFhYWEuYmJiYmJiYmIuY2NjY2NjY2M=');",
+    b"<?php use function base64_decode as decode; $x=decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
+    b"<?php $decode='base64_decode'; $x=$decode('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b"<?php json_decode(base64_decode('eyJwYXNzd29yZCI6ImZpeHR1cmUifQ=='), true);",
     b"<?php json_decode(hex2bin('7b2270617373776f7264223a2266697874757265227d'), true);",
     b'<?php unserialize(\'a:1:{s:8:"password";s:7:"fixture";}\');',
@@ -194,6 +200,10 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php $cfg = [chr(112).chr(97).chr(115).chr(115).chr(119).chr(111) "
     b".chr(114).chr(100) => 'fixture'];",
     b"<?php $c->setParameter(value: ('fixture'), name: 'database_password');",
+    b"<?php $c->setParameter(value: ('fixture#'), name: 'database_password');",
+    b"<?php $c->setParameter(value: ('fixture/*'), name: 'database_password');",
+    b"<?php $c->setParameter(value: ('fixture'), name: 'pa'.'ssword');",
+    b'<?php $c->setParameter(value: ("fixture"), name: "pa\\x73sword");',
     b"<?php $c->setParameter(value: strval('fixture'), name: 'database_password');",
     b"<?php $c->setParameter(value: 'fixture' /* public */, name: 'database_password');",
     b"<?php $c->setParameter(value: 'fixture', /* public */ name: 'database_password');",
@@ -203,6 +213,9 @@ _PHP_PARSER_BYPASS_REPROS = (
     b'<config><entry key="password">fixture-value</entry></config>',
     b"<!-- <password>fixture-value</password> -->",
     b'<config><property name="password" value="fixture"/></config>',
+    b'<property name="password" value=">>>"/>',
+    b'<!DOCTYPE config [<!ELEMENT config (#PCDATA)><!ENTITY password "fixture">]>'
+    b"<config>&password;</config>",
     b'<config><password value="fixture"/></config>',
     b"<config><" + b"x" * 300 + b"password>fixture</" + b"x" * 300 + b"password></config>",
     b"<?php echo '<password>fixture-value</password>'; ?>",
@@ -245,6 +258,8 @@ def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes)
         b"<?php $cfg = [('public' . '_name') => 'fixture-value'];",
         b'<?php parse_str("public=label", $arr);',
         b"<?php $container->setParameter('public_name', 'Public');",
+        b"<?php $c->setParameter(value: ('fixture#'), name: 'public_name');",
+        b"<?php $c->setParameter(value: ('fixture/*'), name: 'public_name');",
     ],
 )
 def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> None:
@@ -253,6 +268,22 @@ def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> 
         assert not scanner.feed(content[:split])
         assert not scanner.feed(content[split:])
     assert not _scan_in_chunks(content, 1)
+
+
+@pytest.mark.parametrize(
+    ("encoded", "decoded"),
+    [
+        (
+            b"aHR0cHM6Ly9maXh0dXJlOmV4YW1wbGVAaG9zdC5pbnZhbGlkLw==",
+            "https://fixture:example@host.invalid/",
+        ),
+        (b"Z2hwX2FhYWFhYWFhYWFhYWFhYWFhYWFh", "ghp_aaaaaaaaaaaaaaaa"),
+        (b"YWFhYWFhYWEuYmJiYmJiYmIuY2NjY2NjY2M=", "aaaaaaaa.bbbbbbbb.cccccccc"),
+    ],
+)
+def test_base64_decoding_uses_shared_credential_detector(encoded: bytes, decoded: str) -> None:
+    assert contains_credential_like(decoded)
+    assert _SecretContentScanner._contains_transformed_secret_value(encoded)
 
 
 @pytest.mark.parametrize("lvalue", _PHP_COMPUTED_LVALUES)
