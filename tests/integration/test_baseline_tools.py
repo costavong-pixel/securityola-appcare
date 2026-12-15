@@ -346,6 +346,47 @@ def test_build_lock_rejects_stale_declared_build_requirements(tmp_path: Path) ->
     assert any("input digest is stale" in error for error in validate_build_lock(repo))
 
 
+def test_build_lock_rejects_stale_runtime_dependency(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    project = repo / "pyproject.toml"
+    project.write_text(
+        '[build-system]\nrequires = ["setuptools==84.1.0"]\n'
+        '[project]\ndependencies = ["example==1.0"]\n',
+        encoding="utf-8",
+    )
+    (repo / "requirements-dev.txt").write_text("setuptools==84.1.0\n", encoding="utf-8")
+    from scripts.check_build_lock import input_digest
+
+    original_digest = input_digest(repo)
+    lock = repo / "requirements-dev.lock"
+    lock.write_text(
+        "# appcare-lock-input-sha256: "
+        + original_digest
+        + "\nsetuptools==84.1.0 \\\n    --hash=sha256:"
+        + "1" * 64
+        + "\nexample==1.0 \\\n    --hash=sha256:"
+        + "2" * 64
+        + "\n",
+        encoding="utf-8",
+    )
+    assert validate_build_lock(repo)[0].startswith("build lock is fresh:")
+    project.write_text(
+        '[build-system]\nrequires = ["setuptools==84.1.0"]\n'
+        '[project]\ndependencies = ["example==1.1"]\n',
+        encoding="utf-8",
+    )
+    assert any("input digest is stale" in error for error in validate_build_lock(repo))
+    lock.write_text(
+        lock.read_text(encoding="utf-8").replace(original_digest, input_digest(repo)),
+        encoding="utf-8",
+    )
+    assert any(
+        "lock version drift for example: expected 1.1, found 1.0" in error
+        for error in validate_build_lock(repo)
+    )
+
+
 def test_build_lock_rejects_fake_stale_input_metadata(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

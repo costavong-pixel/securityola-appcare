@@ -53,9 +53,24 @@ def _read_build_requirements(path: Path) -> list[tuple[str, str]]:
     return [_parse_pin(value, "pyproject.toml build-system.requires") for value in requires]
 
 
+def _read_project_requirements(path: Path) -> list[tuple[str, str]]:
+    with path.open("rb") as stream:
+        document = tomllib.load(stream)
+    project = document.get("project")
+    if project is None:
+        return []
+    if not isinstance(project, dict) or not isinstance(project.get("dependencies"), list):
+        raise ValueError("pyproject.toml project.dependencies must be a list")
+    dependencies = project["dependencies"]
+    if not all(isinstance(value, str) for value in dependencies):
+        raise ValueError("pyproject.toml project.dependencies must contain strings")
+    return [_parse_pin(value, "pyproject.toml project.dependencies") for value in dependencies]
+
+
 def input_manifest(repo_root: Path) -> dict[str, list[tuple[str, str]]]:
     return {
         "build-system.requires": _read_build_requirements(repo_root / "pyproject.toml"),
+        "project.dependencies": _read_project_requirements(repo_root / "pyproject.toml"),
         "requirements-dev.txt": _read_requirements(repo_root / "requirements-dev.txt"),
     }
 
@@ -135,7 +150,9 @@ def validate(repo_root: Path) -> list[str]:
         )
 
     direct_requirements = manifest["requirements-dev.txt"]
-    required = manifest["build-system.requires"] + direct_requirements
+    required = (
+        manifest["build-system.requires"] + manifest["project.dependencies"] + direct_requirements
+    )
     for name, version in required:
         normalized = _normalize_name(name)
         record = locked.get(normalized)

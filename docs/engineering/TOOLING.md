@@ -10,12 +10,12 @@ All versions below are the versions verified for this BETA-00 checkout. A newer 
 | Codex CLI | `0.147.0-alpha.6.6` | Optional local OpenAI CLI; current Codex agent/app/cloud or GitHub Codex review is also accepted and CLI absence/authentication is not a blocker |
 | OpenCode | `1.18.16`, tag `a3647eb025c7615159d417dcc49fc39fdaeba65b` | `anomalyco/opencode`; npm package integrity verified before installation; worker runs in a disposable Git worktree |
 | Worker model | `opencode/deepseek-v4-flash-free` | Exact DeepSeek V4 Flash catalog entry selected only by the bounded project launcher; provider availability and rate limits remain a live smoke gate |
-| pip | `26.2.1` | Pinned in `requirements-dev.txt`; CI does not perform an unpinned upgrade |
+| pip | `26.2.2` | Pinned in `requirements-dev.txt`; CI does not perform an unpinned upgrade |
 | Ruff | `0.16.2` | User-local `uv` tool; pinned in `requirements-dev.txt` |
 | mypy | `2.3.0` | User-local `uv` tool; pinned in `requirements-dev.txt` |
 | pytest | `9.1.1` | Existing verified Python tool; pinned in `requirements-dev.txt` |
 | pip-audit | `2.10.1` | User-local `uv` tool; pinned in `requirements-dev.txt` |
-| PEP 517 build backend | `setuptools 84.0.0`, `wheel 0.48.0` | Included in the hash-locked development set; CI disables build isolation only after installing this exact lock |
+| PEP 517 build backend | `setuptools 84.1.0`, `wheel 0.48.0` | Included in the hash-locked development set; CI disables build isolation only after installing this exact lock |
 
 The reproducible CI tool set is resolved into `requirements-dev.lock` with
 package hashes. CI installs and audits that lock with `--require-hashes`; the
