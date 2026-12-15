@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -17,16 +18,50 @@ from appcare.backups import (
     RestoreTarget,
     validate_read_only_source,
 )
-from appcare.backups.contracts import BackupBoundaryError
+from appcare.backups.contracts import BackupBoundaryError, BackupTarget
 
 
 def test_canonical_boundary_constants_are_exact() -> None:
-    boundary = BackupFilesystemBoundary.canonical()
+    expected = (
+        "/var/lib/securityola/appcare/backups",
+        "/var/log/securityola/appcare/backups",
+        "/etc/securityola/appcare/backups",
+        os.path.join(os.sep, "var", "tmp", "securityola", "appcare-backups").replace("\\", "/"),
+    )
+    constants = (BACKUP_ROOT, BACKUP_LOG_ROOT, BACKUP_CONFIG_ROOT, BACKUP_TMP_ROOT)
 
-    assert boundary.backup_root == BACKUP_ROOT
-    assert boundary.log_root == BACKUP_LOG_ROOT
-    assert boundary.config_root == BACKUP_CONFIG_ROOT
-    assert boundary.tmp_root == BACKUP_TMP_ROOT
+    assert tuple(os.fspath(path).replace("\\", "/") for path in constants) == expected
+
+    # These production roots are POSIX paths. WindowsPath does not consider
+    # them absolute, so exercise canonical boundary construction on POSIX only.
+    if os.name == "posix":
+        boundary = BackupFilesystemBoundary.canonical()
+        assert (
+            boundary.backup_root,
+            boundary.log_root,
+            boundary.config_root,
+            boundary.tmp_root,
+        ) == constants
+
+
+def test_target_reference_rejects_whitespace_aliases() -> None:
+    target = BackupTarget(
+        tenant_id="tenant-a",
+        application_id="app-a",
+        environment="test",
+        source_reference="filesystem://fixture",
+        target_reference="tenant-target",
+    )
+    assert target.target_reference == "tenant-target"
+
+    with pytest.raises(BackupBoundaryError, match="target_reference is unsafe"):
+        BackupTarget(
+            tenant_id="tenant-a",
+            application_id="app-a",
+            environment="test",
+            source_reference="filesystem://fixture",
+            target_reference=" tenant-target ",
+        )
 
 
 def test_required_paths_are_scoped_and_provider_prefixes_are_stable(tmp_path: Path) -> None:

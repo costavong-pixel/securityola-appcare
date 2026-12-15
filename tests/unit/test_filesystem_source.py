@@ -20,6 +20,7 @@ from appcare.backups import (
     LinuxFilesystemBackupSource,
     filesystem_source_reference,
 )
+from appcare.backups.policy import FilesystemContentPolicy, FilesystemPolicyRule
 from appcare.revision import (
     BaselineEntry,
     BaselinePolicy,
@@ -61,7 +62,24 @@ def _revision(root: Path) -> CapturedApplicationRevision:
 def _source(
     root: Path, *, limits: FilesystemSourceLimits | None = None
 ) -> LinuxFilesystemBackupSource:
-    return LinuxFilesystemBackupSource.for_fixture(_revision(root), limits=limits)
+    revision = _revision(root)
+    return LinuxFilesystemBackupSource.for_fixture(
+        revision, limits=limits, policy=_fixture_policy(revision)
+    )
+
+
+def _fixture_policy(revision: CapturedApplicationRevision) -> FilesystemContentPolicy:
+    return FilesystemContentPolicy.for_revision(
+        revision,
+        version="fixture-v1",
+        approved_at=datetime(2026, 9, 3, 12, 0, tzinfo=UTC),
+        allowed_classes=("DURABLE_APPLICATION",),
+        rules=tuple(
+            FilesystemPolicyRule(entry.relative_path, "DURABLE_APPLICATION")
+            for entry in revision.manifest
+            if entry.entry_type == "file" and entry.classification == "included"
+        ),
+    )
 
 
 def _hardlink_revision(root: Path) -> CapturedApplicationRevision:
@@ -124,7 +142,10 @@ def test_capture_is_deterministic_and_excludes_secret_contents(tmp_path: Path) -
     secret = next(item for item in first.entries if item.relative_path == ".env")
     assert secret.classification is FilesystemEntryClass.SECRET_EXCLUDED
     assert secret.sha256 is None
-    safe = next(item for item in first.entries if item.relative_path == "index.php")
+    markup = next(item for item in first.entries if item.relative_path == "index.php")
+    assert markup.classification is FilesystemEntryClass.SECRET_EXCLUDED
+    assert markup.sha256 is None
+    safe = next(item for item in first.entries if item.relative_path == "assets/logo.txt")
     assert safe.classification is FilesystemEntryClass.SAFE_FILE
     assert safe.sha256 is not None
     directory = next(item for item in first.entries if item.relative_path == "assets")
@@ -444,7 +465,9 @@ def test_baseline_secret_exclusion_is_monotonic_even_for_unremarkable_names(
         return real_open(root_fd, relative_path)
 
     monkeypatch.setattr(filesystem, "_open_relative_regular_file", track_open)
-    with LinuxFilesystemBackupSource.for_fixture(revision) as source:
+    with LinuxFilesystemBackupSource.for_fixture(
+        revision, policy=_fixture_policy(revision)
+    ) as source:
         entries = tuple(source.iter_entries(_target(root)))
         excluded = next(item for item in entries if item.relative_path == "notes.txt")
         assert excluded.classification is FilesystemEntryClass.SECRET_EXCLUDED

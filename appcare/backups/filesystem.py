@@ -9,7 +9,9 @@ memory.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
+import json
 import os
 import re
 import stat
@@ -23,10 +25,22 @@ from threading import Lock
 from typing import Final
 
 from ..revision import CapturedApplicationRevision, EvidenceClass, is_secret_path_name
-from ..services.security import SECRET_IDENTIFIER_PATTERN_BYTES, SECRET_PROVIDER_TOKEN_PATTERN_BYTES
+from ..services.security import (
+    CREDENTIAL_IDENTIFIER_BYTES,
+    CREDENTIAL_TOKEN_PREFIXES_BYTES,
+    SECRET_IDENTIFIER_CORE_WORDS,
+    SECRET_IDENTIFIER_PATTERN_BYTES,
+    contains_credential_like,
+)
 from .contracts import BackupBoundaryError, BackupTarget, validate_path_segment
 from .models import BackupComponent
 from .paths import validate_read_only_source
+from .policy import (
+    CONTENT_DATA_CLASSES,
+    FILESYSTEM_DATA_CLASSES,
+    FilesystemContentPolicy,
+    FilesystemPolicyError,
+)
 
 
 class FilesystemSourceError(BackupBoundaryError):
@@ -49,6 +63,8 @@ class FilesystemEntryClass(StrEnum):
     SPECIAL_FILE_DENIED = "special_file_denied"
     HARDLINK_DENIED = "hardlink_denied"
     OVERSIZED_DENIED = "oversized_denied"
+    UNKNOWN_UNAPPROVED = "unknown_unapproved"
+    POLICY_EXCLUDED = "policy_excluded"
 
 
 _MAX_ENTRIES: Final = 100_000
@@ -57,490 +73,472 @@ _MAX_TOTAL_BYTES: Final = 2 * 1024 * 1024 * 1024
 _MAX_CHUNK_BYTES: Final = 8 * 1024 * 1024
 _MAX_SYMLINK_BYTES: Final = 4096
 _SECRET_DIRECTORY_NAMES: Final = frozenset({".ssh", "secrets", "credentials"})
+# Unapproved config and script-like names retain metadata only. Explicitly
+# admitted paths are still subject to the complete-file secret deny scan.
 _CONFIG_SUFFIXES: Final = (
     ".cfg",
     ".conf",
     ".ini",
     ".json",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".html",
+    ".htm",
+    ".shtml",
+    ".shtm",
+    ".xhtml",
+    ".xht",
+    ".mhtml",
+    ".mht",
+    ".svg",
+    ".svgz",
+    ".vue",
+    ".svelte",
+    ".astro",
+    ".mdx",
+    ".map",
+    ".php",
+    ".php3",
+    ".php4",
+    ".php5",
+    ".php6",
+    ".php7",
+    ".php8",
+    ".phtml",
+    ".pht",
+    ".phps",
+    ".phar",
+    ".inc",
+    ".tpl",
+    ".twig",
+    ".hbs",
+    ".handlebars",
+    ".mustache",
+    ".ejs",
+    ".pug",
+    ".jade",
+    ".njk",
+    ".erb",
+    ".liquid",
+    ".jsp",
+    ".asp",
+    ".aspx",
+    ".cshtml",
+    ".jinja",
+    ".jinja2",
+    ".j2",
     ".properties",
     ".toml",
     ".xml",
     ".yaml",
     ".yml",
 )
-_SECRET_CONTENT_PATTERNS: Final = (
-    re.compile(rb"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(rb"(?i)\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(SECRET_PROVIDER_TOKEN_PATTERN_BYTES),
+# Shared raw vocabulary; PHP is classified conservatively, never parsed.
+_SECRET_NAME: Final = rb"(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd)"
+_SECRET_NAME_PATTERN: Final = re.compile(_SECRET_NAME, re.IGNORECASE)
+_WRITE_OPERATOR: Final = rb"(?<![=!<>])(?:(?:\?\?|\*\*|<<|>>|[.+*/%&|^?-])?=(?![=>]))"
+_NAMED_PREFIX: Final = _SECRET_NAME + rb"[\"']?\s*(?:\]\s*)?"
+_NAMED_VALUE_PATTERN: Final = re.compile(
+    _NAMED_PREFIX
+    + rb"(?:"
+    + _WRITE_OPERATOR
+    + rb"|:(?![/=])|=>)\s*(?:[\"'][^\"']|[^\s\"';,}\])/>&=])",
+    re.IGNORECASE,
 )
-_SECRET_SCAN_TAIL_BYTES: Final = 4096
-_DEFINE_SECRET_IDENTIFIER_PATTERN: Final = re.compile(
-    rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd|authorization)"
+# A comment can separate a name/operator/value by arbitrarily many bytes.
+# Exclude at its opening marker instead of buffering or interpreting its body.
+_NAMED_COMMENT_PATTERN: Final = re.compile(
+    _NAMED_PREFIX + rb"(?:(?:" + _WRITE_OPERATOR + rb"|:(?![/=])|=>)\s*)?(?:/\*|//|\#)",
+    re.IGNORECASE,
 )
-_DEFINE_SECRET_TAIL_BYTES: Final = 128
-_IDENTIFIER_BYTES: Final = frozenset(
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+_LONG_SECRET_NAME_PATTERN: Final = re.compile(_SECRET_NAME + rb"[a-z0-9_-]{256}", re.IGNORECASE)
+# The only PHP exception is a short, complete public constant definition.
+# Shared secret identifiers are checked independently, including in its value.
+_PHP_PUBLIC_LITERAL: Final = rb"(?:'[^'\\$]{0,128}'|\"[^\"\\$]{0,128}\")"
+_PHP_PUBLIC_DEFINE_PATTERN: Final = re.compile(
+    rb"\bdefine\s*\(\s*(?:"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*,\s*"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*(?:,\s*(?:true|false)\s*)?"
+    + rb"|(?:strtolower|strtoupper)\s*\(\s*"
+    + _PHP_PUBLIC_LITERAL
+    + rb"\s*\)\s*,\s*(?:''|\"\")\s*)\)",
+    re.IGNORECASE,
 )
-_WHITESPACE_BYTES: Final = frozenset(b" \t\r\n\f\v")
-_VALUE_TERMINATORS: Final = frozenset(b"'\"\r\n,})")
+# Match dangerous names even as quoted callbacks or imports. There is no list
+# of callback consumers: register_shutdown_function/ob_start/etc. need no rules.
+_PHP_RISK_PATTERN: Final = re.compile(
+    rb"\b(?:define|eval|assert|chr|implode|join|base64_decode|hex2bin|rawurldecode|urldecode|"
+    rb"str_rot13|strrev|unserialize|parse_str|extract|call_user_func(?:_array)?|"
+    rb"forward_static_call(?:_array)?|create_function|fromcallable|"
+    rb"[a-z0-9_]*callback[a-z0-9_]*|reflection[a-z0-9_]*)\b"
+    rb"|\$\s*(?:\$|\{)|->\s*(?:\$|\{)|\$[a-z_][a-z0-9_]*\s*(?:\(|::)"
+    rb"|[\]\)]\s*\(|['\"]\s*\(|<<<|`|\#\["
+    rb"|['\"]\s*(?:\.|/[/*]|\#)|\.=|\\(?:x[0-9a-f]|u\{|[0-7])"
+    rb"|\[\s*(?:\$|\(|/\*|[a-z_\\][a-z0-9_\\]*\s*\()"
+    rb"|(?<![$a-z0-9_])(?!(?:php)\b)[a-z_][a-z0-9_]*\s*//"
+    rb"|\)\s*=>|\b(?:name|key)\s*:\s*\$"
+    rb"|[^\s]{256}",
+    re.IGNORECASE,
+)
+_WHITESPACE_PATTERN: Final = re.compile(rb"\s+")
+# File extensions cannot identify every script or inline-script container.
+# Treat these content markers as ambiguous in any file, including examples and
+# comments; the fixed rolling window handles split chunks without parsing.
+_EXECUTABLE_CONTENT: Final = re.compile(
+    rb"(?:\#\!|<\s*script\b|\bon[a-z0-9_-]{2,64}\s*=|"
+    rb"javascript\s*:|<\?(?:php\b|=|\s|/\*|//|\#)|<%)",
+    re.IGNORECASE,
+)
+# These are bounded ambiguity markers, not a language parser. A long call is
+# excluded before its opening can roll out of the fixed scan window.
+_PHP_DYNAMIC_CALL: Final = re.compile(
+    rb"(?:\b(?!(?:foreach|if|while|switch|for|catch|isset|empty|unset|array)\b)"
+    rb"[a-z_\\][a-z0-9_\\]*\s*|\*/\s*)"
+    rb"\([^)]{0,256}(?:\$|[^)]{256})",
+    re.IGNORECASE,
+)
+_COMPUTED_PROPERTY: Final = re.compile(
+    rb"(?:\{\s*(?:\[|/\*|//)|\[\s*[a-z_][a-z0-9_]*\s*\[|"
+    rb"\[[^\]]{0,256}(?:\]\s*:|/\*|//|[^\]]{256}))",
+    re.IGNORECASE,
+)
+# After an obvious member receiver, allow only bounded plain quoted keys or
+# numeric indexes. Other member expressions are ambiguous irrespective of use.
+# Defer inspection until the rolling suffix is complete, so a chunk ending in
+# the middle of a safe literal cannot cause a false exclusion.
+_DYNAMIC_MEMBER: Final = re.compile(
+    rb"(?:(?<![a-z0-9_$\x80-\xff])[a-z_$\x80-\xff][a-z0-9_$\x80-\xff]*|"
+    rb"[\]\)]|\?\.|\*/)\s*"
+    rb"\[(?!\s*(?:'[^'\\\]]{0,256}'|\"[^\"\\\]]{0,256}\"|"
+    rb"0x[0-9a-f]+|0o[0-7]+|0b[01]+|[0-9]+)\s*\])|"
+    rb"(?<![a-z0-9_$\x80-\xff])(?!(?:php)\b)[a-z_$\x80-\xff]"
+    rb"[a-z0-9_$\x80-\xff]*\s*//|(?:[\]\)]|\?\.)\s*//",
+    re.IGNORECASE,
+)
+# Reflective writes can assemble a key without exposing a secret word. Treat
+# these write primitives and ambiguous comments near their receivers as risky;
+# a small literal Reflect.set call is the sole bounded public exception.
+_DYNAMIC_WRITE_PRIMITIVE: Final = re.compile(
+    rb"\b(?:reflect\s*\.\s*set\b|object\s*\.\s*defineproperty\b|"
+    rb"reflect\s*\[\s*['\"]set['\"]\s*\]|"
+    rb"object\s*\[\s*['\"]defineproperty['\"]\s*\]|"
+    rb"(?:reflect|object)\s*(?:\.\s*)?(?:/\*|//))",
+    re.IGNORECASE,
+)
+# Destructuring can hide a reflective write behind an arbitrary alias. Exclude
+# a bounded binding from these providers, plus comments or overflow around an
+# ambiguous declaration, without tracking bindings or parsing expressions.
+_DESTRUCTURED_WRITE_PRIMITIVE: Final = re.compile(
+    rb"(?:\{[^{}]{0,256}\}\s*=\s*(?:reflect|object)\b|"
+    rb"\b(?:const|let|var)\s*\{[^{}]{0,256}"
+    rb"(?:\}\s*(?:/\*|//)|\}\s*=\s*(?:/\*|//)|[^{}]{256}))",
+    re.IGNORECASE,
+)
+# Shared credential names assembled from quoted literals are ambiguous. The
+# finite prefix set is derived from the same vocabulary used by security.py.
+_SECRET_FRAGMENT_PREFIXES: Final = frozenset(
+    word[:index] for word in SECRET_IDENTIFIER_CORE_WORDS for index in range(1, len(word))
+)
+_LITERAL_NAME_FRAGMENT: Final = re.compile(rb"(['\"])([a-z0-9_-]{1,64})\1", re.IGNORECASE)
+_LONG_LITERAL_NAME_FRAGMENT: Final = re.compile(rb"['\"][a-z0-9_-]{65}", re.IGNORECASE)
+_MAX_LITERAL_PREFIXES: Final = 256
+# Without interpreting a programming language, escaped characters, templates,
+# and common string transformations cannot be proven to construct public
+# names. Deny the complete file when these bounded markers appear.
+_ENCODED_NAME_AMBIGUITY: Final = re.compile(rb"(?:`|\\(?:x|u|[0-7]))", re.IGNORECASE)
+# These platform decoders can produce credential names without recognizable
+# literal fragments. Exclude their uses, including aliases, whole-file.
+_DECODING_PRIMITIVE: Final = re.compile(
+    rb"(?<![a-zA-Z0-9_$])(?:Buffer|ArrayBuffer|SharedArrayBuffer|TextDecoder|"
+    rb"DataView|Uint8Array|Uint8ClampedArray|URLSearchParams|URL|querystring|"
+    rb"decodeURIComponent|decodeURI|unescape)(?![a-zA-Z0-9_$])"
+)
+_TRANSFORM_NAMES: Final = (
+    rb"(?:replaceall|replace|normalize|charcodeat|charat|concat|substring|substr|slice|"
+    rb"tolowercase|touppercase|fromcharcode|fromcodepoint|decodeuricomponent|decodeuri|"
+    rb"unescape|escape|atob|btoa|base64_decode|hex2bin|split|join|parseint)"
+)
+_STRING_TRANSFORM_PRIMITIVE: Final = re.compile(
+    rb"(?:\.\s*"
+    + _TRANSFORM_NAMES
+    + rb"\b|\*/\s*"
+    + _TRANSFORM_NAMES
+    + rb"\b|\b"
+    + _TRANSFORM_NAMES
+    + rb"\s*(?:['\"]\s*\]\s*)?\()",
+    re.IGNORECASE,
+)
+# Numeric toString(radix) can synthesize names without literal fragments.
+# Permit only an unambiguous no-argument call; references and other calls fail
+# closed, including computed literal access and aliases.
+_TOSTRING_ACCESS: Final = re.compile(
+    rb"(?:\.\s*tostring\b|\[\s*['\"]tostring['\"]\s*\]|\*/\s*tostring\b)",
+    re.IGNORECASE,
+)
+_TOSTRING_EMPTY_CALL: Final = re.compile(
+    rb"(?:\.\s*tostring\b|\[\s*['\"]tostring['\"]\s*\])\s*\(\s*\)",
+    re.IGNORECASE,
+)
+# RegExp.source can extract a secret-shaped key without any quoted fragments.
+# Exclude ambiguous source-property access without identifying receiver types.
+_SOURCE_ACCESS: Final = re.compile(
+    rb"(?:\.\s*source\b|\[\s*['\"]source['\"]\s*\]|\*/\s*source\b)",
+    re.IGNORECASE,
+)
+# Regex/string extraction can materialize a credential name from source text.
+# Treat extraction method access as ambiguous, irrespective of receiver type.
+_REGEX_EXTRACTION: Final = re.compile(
+    rb"(?:\.\s*(?:exec|matchall|match)\b|"
+    rb"\[\s*['\"](?:exec|matchall|match)['\"]\s*\]|"
+    rb"\*/\s*(?:exec|matchall|match)\b)",
+    re.IGNORECASE,
+)
+_REFLECT_PUBLIC_CALL: Final = re.compile(
+    rb"\breflect\s*\.\s*set\s*\(\s*[a-z_$][a-z0-9_$]{0,63}\s*,\s*"
+    rb"(?P<kq>['\"])(?P<key>[a-z0-9_-]{1,64})(?P=kq)\s*,\s*"
+    rb"(?P<vq>['\"])[a-z0-9_ -]{0,128}(?P=vq)\s*\)",
+    re.IGNORECASE,
+)
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
+_SCAN_WINDOW_BYTES: Final = 1024
+_SCAN_BLOCK_BYTES: Final = 4096
 
 
-class _SecretContentScanner:
-    """Scan bounded chunks, including long PHP ``define`` expressions.
+class _CredentialValueScanner:
+    """Constant-space automata for the shared helper's raw credential language.
 
-    Assignments and PHP define calls retain constant parser state, including
-    across arbitrarily long whitespace. Fixed-width markers use an overlap.
+    Counts saturate at the acceptance threshold; no candidate is truncated or
+    discarded. ASCII byte classes conservatively also exclude ambiguous binary
+    and Unicode contexts. AKIA's trailing boundary is deliberately conservative.
+    Every shared-helper match must be excluded, even in comments or examples.
     """
 
     def __init__(self) -> None:
-        self._tail = b""
-        self._identifier = bytearray()
-        self._identifier_overflow = False
-        self._waiting_for_open = False
-        self._pending_comment_slash = False
-        self._line_comment = False
-        self._block_comment = False
-        self._block_comment_star = False
-        self._in_define_call = False
-        self._define_depth = 0
-        self._quote: int | None = None
-        self._escaped = False
-        self._call_tail = b""
-        self._found = False
-        self._assignment_state = 0
-        self._assignment_arrow_possible = False
-        self._assignment_quote: int | None = None
-        self._assignment_search_quote: int | None = None
-        self._assignment_search_escape = False
-        self._assignment_search_comment = 0
-        self._assignment_search_comment_star = False
-        self._assignment_token = bytearray()
-        self._assignment_token_overflow = False
-        self._assignment_comment = 0
-        self._assignment_comment_star = False
-        self._php_tag_match = 0
-        self._quoted_key_state = 0
-        self._quoted_key_quote = 0
-        self._quoted_key_token = bytearray()
-        self._quoted_key_comment = 0
-        self._quoted_key_comment_star = False
-        self._quoted_key_line_context = False
-        self._quoted_key_previous_slash = False
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._prefix = b""
+        self._word_bits = 0
+        self._url: set[int] = set()
+        self._jwt_dots = 0
+        self._jwt_run = 0
+        self._tokens: set[tuple[int, int]] = set()
+        self._bearers: set[int] = set()
+        self._pem: set[int] = set()
 
     def feed(self, chunk: bytes) -> bool:
-        """Consume one bounded chunk and report whether it contains a secret."""
+        identifiers = CREDENTIAL_IDENTIFIER_BYTES
+        for character in self._decoder.decode(chunk):
+            # Python's shared string regexes use Unicode whitespace and case
+            # folding. Decode incrementally (at most three pending UTF-8
+            # bytes). The four extra Unicode IGNORECASE letters are the same
+            # ones admitted by Python's shared [A-Z] string regexes.
+            folded = {"İ": "i", "ı": "i", "ſ": "s", "K": "k"}.get(character, character)
+            byte = ord(folded) if ord(folded) < 128 else 255
+            lower = bytes((byte,)).lower()
+            self._prefix = (self._prefix + lower)[-12:]
+            self._word_bits = (
+                (self._word_bits << 1) | int(character.isalnum() or character == "_")
+            ) & 0xFFF
+            whitespace = character.isspace()
+            # URL: username (one or more), ':', password (one or more), '@'.
+            url: set[int] = set()
+            for state in self._url:
+                if state <= 1:
+                    if state == 1 and byte == 58:
+                        url.add(2)
+                    if not whitespace and byte not in b"/:":
+                        url.add(1)
+                elif byte == 64:
+                    if state == 3:
+                        return True
+                elif not whitespace:
+                    url.add(3)
+            if self._prefix.endswith((b"http://", b"https://")):
+                url.add(0)
+            self._url = url
 
-        if self._found:
+            # JWT's shared regex is case-sensitive and admits ASCII only.
+            if ord(character) < 128 and ord(character) in identifiers:
+                self._jwt_run = min(8, self._jwt_run + 1)
+                if self._jwt_dots == 2 and self._jwt_run == 8:
+                    return True
+            elif byte == 46:
+                self._jwt_dots = min(2, self._jwt_dots + 1) if self._jwt_run == 8 else 0
+                self._jwt_run = 0
+            else:
+                self._jwt_dots = self._jwt_run = 0
+
+            tokens: set[tuple[int, int]] = set()
+            for threshold, count in self._tokens:
+                allowed = (
+                    byte in identifiers
+                    if threshold == 8
+                    else lower in b"abcdefghijklmnopqrstuvwxyz0123456789"
+                )
+                if allowed:
+                    if count + 1 == threshold:
+                        return True
+                    tokens.add((threshold, count + 1))
+            if self._prefix.endswith(CREDENTIAL_TOKEN_PREFIXES_BYTES):
+                tokens.add((8, 0))
+            if self._prefix.endswith((b"sk_live_", b"sk_test_", b"rk_live_", b"rk_test_")):
+                tokens.add((16, 0))
+            if self._prefix.endswith(b"akia") and not self._word_bits & (1 << 4):
+                # The trailing boundary is conservatively omitted: no EOF
+                # finalization call is needed to exclude an AKIA candidate.
+                tokens.add((16, 0))
+            self._tokens = tokens
+
+            bearers: set[int] = set()
+            for state in self._bearers:
+                if state == 0:
+                    if whitespace:
+                        bearers.add(1)
+                elif state == 1 and whitespace:
+                    bearers.add(1)
+                elif byte in identifiers or byte in b".~":
+                    if state + 1 == 21:
+                        return True
+                    bearers.add(state + 1)
+            if self._prefix.endswith(b"bearer") and not self._word_bits & (1 << 6):
+                bearers.add(0)
+            self._bearers = bearers
+
+            suffix = b"private key-----"
+            pem: set[int] = set()
+            for state in self._pem:
+                if state == 0 and (lower in b"abcdefghijklmnopqrstuvwxyz0123456789 "):
+                    pem.add(0)
+                if lower == suffix[state : state + 1]:
+                    if state + 1 == len(suffix):
+                        return True
+                    pem.add(state + 1)
+            if self._prefix.endswith(b"-----begin "):
+                pem.add(0)
+            self._pem = pem
+        return False
+
+
+class _SecretContentScanner:
+    """Fixed-window raw detection plus a conservative whole-file PHP policy.
+
+    PHP tags and risk markers are sticky independent flags, in either order.
+    No statements, strings, comments, calls, arrays, or bindings are parsed.
+    Harmless malformed source is not a secret by itself. Public computed forms
+    can be omitted when they share an ambiguity marker with credential writes.
+    """
+
+    def __init__(self) -> None:
+        self._credentials = _CredentialValueScanner()
+        self._raw_decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+        self._raw_tail = b""
+        self._php = False
+        self._php_risk = False
+        self._literal_prefixes: set[bytes] = set()
+        self._detected = False
+
+    def feed(self, chunk: bytes) -> bool:
+        if self._detected:
             return True
-        window = self._tail + chunk
-        if any(pattern.search(window) for pattern in _SECRET_CONTENT_PATTERNS):
-            self._found = True
-            return True
-        self._found = (
-            self._scan_assignments(chunk)
-            or self._scan_define_calls(chunk)
-            or self._scan_quoted_keys(chunk)
+        for offset in range(0, len(chunk), _SCAN_BLOCK_BYTES):
+            block = chunk[offset : offset + _SCAN_BLOCK_BYTES]
+            self._detected |= self._credentials.feed(block)
+            # Incremental decoding preserves split Unicode spaces, including
+            # ECMAScript FEFF. Collapsing gaps keeps pending raw names in view.
+            normalized = "".join(
+                " " if character.isspace() or character == "\ufeff" else character
+                for character in self._raw_decoder.decode(block)
+            ).encode("utf-8", "surrogateescape")
+            self._inspect_window(normalized)
+            if self._detected:
+                return True
+        return False
+
+    def _inspect_window(self, content: bytes, *, final: bool = False) -> None:
+        window = _WHITESPACE_PATTERN.sub(b" ", self._raw_tail + content)
+        self._detected |= bool(
+            contains_credential_like(window.decode("utf-8", "replace"))
+            or _NAMED_VALUE_PATTERN.search(window)
+            or _NAMED_COMMENT_PATTERN.search(window)
+            or _LONG_SECRET_NAME_PATTERN.search(window)
+            or _EXECUTABLE_CONTENT.search(window)
+            or _LONG_LITERAL_NAME_FRAGMENT.search(window)
+            or _ENCODED_NAME_AMBIGUITY.search(window)
         )
-        self._tail = window[-_SECRET_SCAN_TAIL_BYTES:]
-        return self._found
-
-    def _scan_assignments(self, chunk: bytes) -> bool:
-        index = 0
-        while index < len(chunk):
-            byte = chunk[index]
-            self._advance_php_tag(byte)
-            if self._assignment_state == 0:
-                self._advance_assignment_search_comment(byte)
-                if self._assignment_search_quote is not None:
-                    if byte in (ord("\r"), ord("\n")) and not self._assignment_token_may_be_key():
-                        self._assignment_search_quote = None
-                        self._assignment_search_escape = False
-                        self._assignment_token.clear()
-                        self._assignment_token_overflow = False
-                        index += 1
-                        continue
-                    if self._assignment_search_escape:
-                        self._assignment_search_escape = False
-                        self._assignment_token_overflow = True
-                    elif byte == ord("\\"):
-                        self._assignment_search_escape = True
-                    elif byte == self._assignment_search_quote:
-                        self._assignment_search_quote = None
-                        self._finish_assignment_token(quoted=True)
-                    else:
-                        self._append_assignment_token(byte, quoted=True)
-                    index += 1
-                    continue
-                if byte in _IDENTIFIER_BYTES or byte == ord("$"):
-                    self._append_assignment_token(byte, quoted=False)
-                    index += 1
-                    continue
-                self._finish_assignment_token(quoted=False)
-                if self._assignment_state == 0:
-                    if self._assignment_search_comment == 0 and byte in (ord("'"), ord('"')):
-                        self._assignment_search_quote = byte
-                    index += 1
-                    continue
-            if self._assignment_comment:
-                if self._assignment_comment == 1:
-                    if byte == ord("*"):
-                        self._assignment_comment = 3
-                    elif byte == ord("/"):
-                        self._assignment_comment = 2
-                    else:
-                        if self._assignment_state == 3:
-                            return True
-                        self._assignment_state = 0
-                        self._assignment_comment = 0
-                        continue
-                elif self._assignment_comment == 2:
-                    if byte in (ord("\r"), ord("\n")):
-                        self._assignment_comment = 0
-                elif self._assignment_comment_star and byte == ord("/"):
-                    self._assignment_comment = 0
-                    self._assignment_comment_star = False
-                else:
-                    self._assignment_comment_star = byte == ord("*")
-                index += 1
-                continue
-            if byte in _WHITESPACE_BYTES:
-                if self._assignment_search_comment == 2 and byte in (ord("\r"), ord("\n")):
-                    self._assignment_search_comment = 0
-                index += 1
-                continue
-            if self._assignment_state == 1 and byte == ord("/"):
-                if self._assignment_search_comment in (2, 3):
-                    self._assignment_state = 0
-                    continue
-                self._assignment_comment = 1
-                index += 1
-                continue
-            if self._assignment_state == 1 and byte == ord("#"):
-                if self._assignment_search_comment in (2, 3):
-                    self._assignment_state = 0
-                    continue
-                self._assignment_comment = 2
-                index += 1
-                continue
-            if self._assignment_state == 3 and byte == ord("/"):
-                self._assignment_comment = 1
-                index += 1
-                continue
-            if self._assignment_state == 3 and byte == ord("#"):
-                self._assignment_comment = 2
-                index += 1
-                continue
-            if self._assignment_state == 1 and byte in (ord(":"), ord("=")):
-                self._assignment_state = 3
-                self._assignment_arrow_possible = byte == ord("=")
-            elif (
-                self._assignment_state == 3 and byte == ord(">") and self._assignment_arrow_possible
-            ):
-                self._assignment_arrow_possible = False
-            elif self._assignment_state == 3 and byte in (ord("'"), ord('"')):
-                self._assignment_state = 4
-                self._assignment_quote = byte
-                self._assignment_arrow_possible = False
-            elif self._assignment_state == 4 and byte != self._assignment_quote:
-                return True
-            elif self._assignment_state == 3 and byte not in _VALUE_TERMINATORS:
-                return True
-            else:
-                self._assignment_state = 0
-                self._assignment_arrow_possible = False
-                self._assignment_quote = None
-                continue
-            index += 1
-        return False
-
-    def _advance_php_tag(self, byte: int) -> None:
-        """Begin a fresh PHP expression after an HTML text apostrophe."""
-
-        marker = b"<?"
-        if byte == marker[self._php_tag_match]:
-            self._php_tag_match += 1
-            if self._php_tag_match == len(marker):
-                self._php_tag_match = 0
-                self._assignment_state = 0
-                self._assignment_search_quote = None
-                self._assignment_search_escape = False
-                self._assignment_search_comment = 0
-                self._assignment_token.clear()
-                self._assignment_token_overflow = False
-        else:
-            self._php_tag_match = 1 if byte == marker[0] else 0
-
-    def _scan_quoted_keys(self, chunk: bytes) -> bool:
-        """Catch quoted credential keys even inside comments and long gaps."""
-
-        for byte in chunk:
-            was_line_context = self._quoted_key_line_context
-            if byte in (ord("\r"), ord("\n")):
-                self._quoted_key_line_context = False
-                self._quoted_key_previous_slash = False
-            elif self._quoted_key_state == 0 and self._quoted_key_comment == 0:
-                if self._quoted_key_previous_slash and byte == ord("/"):
-                    self._quoted_key_line_context = True
-                self._quoted_key_previous_slash = byte == ord("/")
-            if self._quoted_key_comment == 1:
-                self._quoted_key_comment = 0
-                if byte == ord("*"):
-                    self._quoted_key_comment = 3
-                    continue
-                if byte == ord("/"):
-                    self._quoted_key_comment = 2
-                    continue
-                if self._quoted_key_state == 3:
-                    return True
-                self._quoted_key_state = 0
-            elif self._quoted_key_comment == 2:
-                if byte in (ord("\r"), ord("\n")):
-                    self._quoted_key_comment = 0
-                continue
-            elif self._quoted_key_comment == 3:
-                if was_line_context and byte in (ord("\r"), ord("\n")):
-                    self._quoted_key_comment = 0
-                    self._quoted_key_comment_star = False
-                    self._quoted_key_state = 0
-                    continue
-                if self._quoted_key_comment_star and byte == ord("/"):
-                    self._quoted_key_comment = 0
-                    self._quoted_key_comment_star = False
-                else:
-                    self._quoted_key_comment_star = byte == ord("*")
-                continue
-            if self._quoted_key_state == 0:
-                if byte in (ord("'"), ord('"')):
-                    self._quoted_key_quote = byte
-                    self._quoted_key_token.clear()
-                    self._quoted_key_state = 1
-            elif self._quoted_key_state == 1:
-                if byte == self._quoted_key_quote:
-                    if _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(bytes(self._quoted_key_token)):
-                        self._quoted_key_state = 2
-                    else:
-                        self._quoted_key_state = 0
-                elif byte in _IDENTIFIER_BYTES and len(self._quoted_key_token) < 128:
-                    self._quoted_key_token.append(byte)
-                else:
-                    self._quoted_key_state = 0
-                    if byte in (ord("'"), ord('"')):
-                        self._quoted_key_quote = byte
-                        self._quoted_key_token.clear()
-                        self._quoted_key_state = 1
-            elif self._quoted_key_state == 2:
-                if byte in _WHITESPACE_BYTES:
-                    continue
-                if byte in (ord(":"), ord("=")):
-                    self._quoted_key_state = 3
-                elif byte == ord("/"):
-                    self._quoted_key_comment = 1
-                elif byte == ord("#"):
-                    self._quoted_key_comment = 2
-                else:
-                    self._quoted_key_state = 0
-                    if byte in (ord("'"), ord('"')):
-                        self._quoted_key_quote = byte
-                        self._quoted_key_token.clear()
-                        self._quoted_key_state = 1
-            elif self._quoted_key_state == 3:
-                if byte in _WHITESPACE_BYTES or byte == ord(">"):
-                    continue
-                if byte in (ord("'"), ord('"')):
-                    self._quoted_key_quote = byte
-                    self._quoted_key_state = 4
-                elif byte == ord("/"):
-                    self._quoted_key_comment = 1
-                elif byte == ord("#"):
-                    self._quoted_key_comment = 2
-                elif byte in _VALUE_TERMINATORS:
-                    self._quoted_key_state = 0
-                else:
-                    return True
-            else:
-                if byte == self._quoted_key_quote:
-                    self._quoted_key_state = 0
-                else:
-                    return True
-        return False
-
-    def _assignment_token_may_be_key(self) -> bool:
-        token = bytes(self._assignment_token).strip()
-        return not self._assignment_token_overflow and bool(
-            _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(token)
+        self._php |= b"<?" in window
+        self._detected |= bool(_COMPUTED_PROPERTY.search(window))
+        self._detected |= bool(_DESTRUCTURED_WRITE_PRIMITIVE.search(window))
+        self._php_risk |= bool(_SECRET_NAME_PATTERN.search(window))
+        # Defer the rolling suffix until its bounded public-define exception
+        # is complete. Mask only its keyword; unsafe values remain visible.
+        masked = _PHP_PUBLIC_DEFINE_PATTERN.sub(lambda m: b" " * 6 + m.group()[6:], window)
+        stable = len(window) if final else max(0, len(window) - _SCAN_WINDOW_BYTES)
+        self._scan_literal_fragments(window, stable)
+        masked_reflect = _REFLECT_PUBLIC_CALL.sub(
+            lambda m: (
+                m.group() if _SECRET_NAME_PATTERN.search(m.group("key")) else b" " * len(m.group())
+            ),
+            window,
         )
+        self._detected |= any(
+            m.start() < stable for m in _DYNAMIC_WRITE_PRIMITIVE.finditer(masked_reflect)
+        )
+        self._detected |= any(
+            m.start() < stable for m in _STRING_TRANSFORM_PRIMITIVE.finditer(window)
+        )
+        self._detected |= any(m.start() < stable for m in _DECODING_PRIMITIVE.finditer(window))
+        masked_tostring = _TOSTRING_EMPTY_CALL.sub(lambda m: b" " * len(m.group()), window)
+        self._detected |= any(
+            m.start() < stable for m in _TOSTRING_ACCESS.finditer(masked_tostring)
+        )
+        self._detected |= any(m.start() < stable for m in _SOURCE_ACCESS.finditer(window))
+        self._detected |= any(m.start() < stable for m in _REGEX_EXTRACTION.finditer(window))
+        self._detected |= any(m.start() < stable for m in _DYNAMIC_MEMBER.finditer(window))
+        self._php_risk |= any(m.start() < stable for m in _PHP_RISK_PATTERN.finditer(masked))
+        self._php_risk |= any(m.start() < stable for m in _PHP_DYNAMIC_CALL.finditer(masked))
+        self._raw_tail = window[-_SCAN_WINDOW_BYTES:]
+        self._detected |= self._php and self._php_risk
 
-    def _advance_assignment_search_comment(self, byte: int) -> None:
-        """Keep comment quotes from suppressing subsequent real assignments."""
-
-        if self._assignment_search_quote is not None:
-            return
-        if self._assignment_search_comment == 2:
-            if byte in (ord("\r"), ord("\n")):
-                self._assignment_search_comment = 0
-            return
-        if self._assignment_search_comment == 3:
-            if self._assignment_search_comment_star and byte == ord("/"):
-                self._assignment_search_comment = 0
-                self._assignment_search_comment_star = False
-            else:
-                self._assignment_search_comment_star = byte == ord("*")
-            return
-        if self._assignment_search_comment == 1:
-            self._assignment_search_comment = 0
-            if byte == ord("/"):
-                self._assignment_search_comment = 2
-                return
-            if byte == ord("*"):
-                self._assignment_search_comment = 3
-                return
-        if byte == ord("/"):
-            self._assignment_search_comment = 1
-        elif byte == ord("#"):
-            self._assignment_search_comment = 2
-
-    def _append_assignment_token(self, byte: int, *, quoted: bool) -> None:
-        if quoted and byte in _WHITESPACE_BYTES and not self._assignment_token:
-            return
-        if len(self._assignment_token) < _DEFINE_SECRET_TAIL_BYTES:
-            self._assignment_token.append(byte)
-        elif not quoted or byte not in _WHITESPACE_BYTES:
-            self._assignment_token_overflow = True
-
-    def _finish_assignment_token(self, *, quoted: bool) -> None:
-        token = bytes(self._assignment_token).strip() if quoted else bytes(self._assignment_token)
-        if token.startswith(b"$"):
-            token = token[1:]
-        if not self._assignment_token_overflow and _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(
-            token
-        ):
-            self._assignment_state = 1
-        self._assignment_token.clear()
-        self._assignment_token_overflow = False
-
-    def _scan_define_calls(self, chunk: bytes) -> bool:
-        segment_start = 0
-        index = 0
-        while index < len(chunk):
-            byte = chunk[index]
-            if self._in_define_call:
-                if self._quote is not None:
-                    if self._escaped:
-                        self._escaped = False
-                    elif byte == ord("\\"):
-                        self._escaped = True
-                    elif byte == self._quote:
-                        self._quote = None
-                elif self._consume_comment(byte):
-                    pass
-                elif byte in (ord("'"), ord('"')):
-                    self._quote = byte
-                elif byte == ord("("):
-                    self._define_depth += 1
-                elif byte == ord(")"):
-                    self._define_depth -= 1
-                    if self._define_depth == 0:
-                        call_window = self._call_tail + chunk[segment_start:index]
-                        if _DEFINE_SECRET_IDENTIFIER_PATTERN.search(call_window):
-                            return True
-                        self._in_define_call = False
-                        self._quote = None
-                        self._escaped = False
-                        self._call_tail = b""
-                        index += 1
-                        segment_start = index
-                        continue
-                index += 1
-                continue
-
-            if self._waiting_for_open:
-                if self._consume_comment(byte):
-                    index += 1
-                    continue
-                if byte in _WHITESPACE_BYTES:
-                    index += 1
-                    continue
-                if byte == ord("("):
-                    self._waiting_for_open = False
-                    self._in_define_call = True
-                    self._define_depth = 1
-                    self._quote = None
-                    self._escaped = False
-                    self._call_tail = b""
-                    index += 1
-                    segment_start = index
-                    continue
-                self._waiting_for_open = False
-
-            if byte in _IDENTIFIER_BYTES:
-                if len(self._identifier) < len(b"define"):
-                    self._identifier.append(byte + 0x20 if ord("A") <= byte <= ord("Z") else byte)
+    def _scan_literal_fragments(self, window: bytes, stable: int) -> None:
+        """Recognize split shared names with fixed memory, without parsing code."""
+        for match in _LITERAL_NAME_FRAGMENT.finditer(window):
+            if match.start() >= stable:
+                break
+            fragment = match.group(2).lower()
+            candidates: set[bytes] = set()
+            for prefix in self._literal_prefixes:
+                current = prefix
+                for byte in fragment:
+                    current += bytes((byte,))
+                    if current in SECRET_IDENTIFIER_CORE_WORDS:
+                        self._detected = True
+                        return
+                    if current not in _SECRET_FRAGMENT_PREFIXES:
+                        break
                 else:
-                    self._identifier_overflow = True
-                index += 1
-                continue
+                    candidates.add(current)
+            candidates.update(
+                fragment[index:]
+                for index in range(len(fragment))
+                if fragment[index:] in _SECRET_FRAGMENT_PREFIXES
+            )
+            if len(self._literal_prefixes | candidates) > _MAX_LITERAL_PREFIXES:
+                self._detected = True
+                return
+            self._literal_prefixes.update(candidates)
 
-            is_define = not self._identifier_overflow and self._identifier == b"define"
-            self._identifier.clear()
-            self._identifier_overflow = False
-            if is_define:
-                if byte == ord("("):
-                    self._in_define_call = True
-                    self._define_depth = 1
-                    self._quote = None
-                    self._escaped = False
-                    self._call_tail = b""
-                    index += 1
-                    segment_start = index
-                    continue
-                if byte in _WHITESPACE_BYTES:
-                    self._waiting_for_open = True
-                elif byte == ord("/"):
-                    self._waiting_for_open = True
-                    self._pending_comment_slash = True
-                elif byte == ord("#"):
-                    self._waiting_for_open = True
-                    self._line_comment = True
-            index += 1
-
-        if self._in_define_call:
-            call_window = self._call_tail + chunk[segment_start:]
-            if _DEFINE_SECRET_IDENTIFIER_PATTERN.search(call_window):
-                return True
-            self._call_tail = call_window[-_DEFINE_SECRET_TAIL_BYTES:]
-        return False
-
-    def _consume_comment(self, byte: int) -> bool:
-        """Ignore comment punctuation for call structure, retaining chunk state."""
-
-        if self._line_comment:
-            if byte in (ord("\r"), ord("\n")):
-                self._line_comment = False
-            return True
-        if self._block_comment:
-            if self._block_comment_star and byte == ord("/"):
-                self._block_comment = False
-                self._block_comment_star = False
-            else:
-                self._block_comment_star = byte == ord("*")
-            return True
-        if self._pending_comment_slash:
-            self._pending_comment_slash = False
-            if byte == ord("/"):
-                self._line_comment = True
-                return True
-            if byte == ord("*"):
-                self._block_comment = True
-                self._block_comment_star = False
-                return True
-        if byte == ord("/"):
-            self._pending_comment_slash = True
-            return True
-        if byte == ord("#"):
-            self._line_comment = True
-            return True
-        return False
+    def finish(self) -> bool:
+        """Flush all pending risk checks before any classification or release."""
+        pending = self._raw_decoder.decode(b"", final=True).encode("utf-8", "surrogateescape")
+        self._inspect_window(pending, final=True)
+        return self._detected
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,6 +581,7 @@ class FilesystemEntry:
     ctime_ns: int = 0
     sha256: str | None = None
     symlink_target: str | None = None
+    policy_class: str = "UNKNOWN_UNAPPROVED"
 
     def __post_init__(self) -> None:
         _validate_relative_path(self.relative_path)
@@ -590,6 +589,11 @@ class FilesystemEntry:
             object.__setattr__(self, "entry_type", FilesystemEntryType(self.entry_type))
         if not isinstance(self.classification, FilesystemEntryClass):
             object.__setattr__(self, "classification", FilesystemEntryClass(self.classification))
+        if (
+            not isinstance(self.policy_class, str)
+            or self.policy_class not in FILESYSTEM_DATA_CLASSES
+        ):
+            raise FilesystemSourceError("filesystem entry policy classification is invalid")
         for name in (
             "size_bytes",
             "mode",
@@ -622,9 +626,15 @@ class FilesystemEntry:
 
     def as_dict(self) -> dict[str, object]:
         return {
-            "relative_path": self.relative_path,
+            "relative_path": (
+                "<credential-name-redacted>"
+                if contains_credential_like(self.relative_path)
+                else self.relative_path
+            ),
             "entry_type": self.entry_type.value,
             "classification": self.classification.value,
+            "reason": self.classification.value,
+            "policy_class": self.policy_class,
             "size_bytes": self.size_bytes,
             "mode": self.mode,
             "device": self.device,
@@ -635,13 +645,19 @@ class FilesystemEntry:
             "mtime_ns": self.mtime_ns,
             "ctime_ns": self.ctime_ns,
             "sha256": self.sha256,
-            "symlink_target": self.symlink_target,
+            # Links are never followed or restored. Their target may itself
+            # contain credential material and is unnecessary in evidence.
+            "symlink_target": None,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class FilesystemCapture:
-    """Metadata-only capture result with a deterministic manifest digest."""
+    """Metadata-only capture result with a deterministic manifest digest.
+
+    Included and excluded file counts partition regular files. Unknown count
+    covers every entry type, matching the UNKNOWN_UNAPPROVED data-class count.
+    """
 
     root: str
     root_device: int
@@ -649,6 +665,37 @@ class FilesystemCapture:
     entries: tuple[FilesystemEntry, ...]
     included_bytes: int
     manifest_digest: str
+    policy_version: str | None = None
+    policy_digest: str | None = None
+    classification_counts: tuple[tuple[str, int], ...] = ()
+    data_class_counts: tuple[tuple[str, int], ...] = ()
+    included_file_count: int = 0
+    excluded_file_count: int = 0
+    unknown_unapproved_count: int = 0
+    required_file_excluded: int = 0
+    required_files_complete: bool = False
+
+    def as_dict(self) -> dict[str, object]:
+        """Return sanitized capture evidence for an eventual artifact writer."""
+
+        return {
+            "policy_version": self.policy_version,
+            "policy_digest": self.policy_digest,
+            "entries": [entry.as_dict() for entry in self.entries],
+            "classification_counts": dict(self.classification_counts),
+            "data_class_counts": dict(self.data_class_counts),
+            "included_file_count": self.included_file_count,
+            "excluded_file_count": self.excluded_file_count,
+            "required_file_excluded_count": self.required_file_excluded,
+            "unknown_unapproved_count": self.unknown_unapproved_count,
+            "included_bytes": self.included_bytes,
+            "required_files_complete": self.required_files_complete,
+        }
+
+    def canonical_manifest_bytes(self) -> bytes:
+        return json.dumps(
+            self.as_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
 
 
 @dataclass(slots=True)
@@ -728,6 +775,7 @@ def _entry_from_stat(
     entry_type: FilesystemEntryType,
     classification: FilesystemEntryClass,
     symlink_target: str | None = None,
+    policy_class: str = "UNKNOWN_UNAPPROVED",
 ) -> FilesystemEntry:
     return FilesystemEntry(
         relative_path=relative_path,
@@ -743,6 +791,7 @@ def _entry_from_stat(
         mtime_ns=getattr(metadata, "st_mtime_ns", 0),
         ctime_ns=getattr(metadata, "st_ctime_ns", 0),
         symlink_target=symlink_target,
+        policy_class=policy_class,
     )
 
 
@@ -762,12 +811,13 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None = None,
+        policy: FilesystemContentPolicy | None = None,
     ) -> None:
         if not isinstance(revision, CapturedApplicationRevision):
             raise FilesystemSourceError("captured application revision is required")
         if revision.evidence_class is not EvidenceClass.REAL_TARGET:
             raise FilesystemSourceError("live filesystem revision is required")
-        self._initialize(revision, limits=limits)
+        self._initialize(revision, limits=limits, policy=policy, fixture_policy=False)
 
     @classmethod
     def for_fixture(
@@ -775,6 +825,7 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None = None,
+        policy: FilesystemContentPolicy | None = None,
     ) -> LinuxFilesystemBackupSource:
         """Build an explicitly fixture-scoped source for repository tests only."""
 
@@ -783,7 +834,7 @@ class LinuxFilesystemBackupSource:
         if revision.evidence_class is EvidenceClass.REAL_TARGET:
             raise FilesystemSourceError("fixture source cannot carry real-target evidence")
         instance = cls.__new__(cls)
-        instance._initialize(revision, limits=limits)
+        instance._initialize(revision, limits=limits, policy=policy, fixture_policy=True)
         return instance
 
     def _initialize(
@@ -791,6 +842,8 @@ class LinuxFilesystemBackupSource:
         revision: CapturedApplicationRevision,
         *,
         limits: FilesystemSourceLimits | None,
+        policy: FilesystemContentPolicy | None,
+        fixture_policy: bool,
     ) -> None:
         if revision.source_type != "direct-filesystem":
             raise FilesystemSourceError("filesystem source requires a direct-filesystem revision")
@@ -799,6 +852,23 @@ class LinuxFilesystemBackupSource:
         if revision._source_root_identity is None:
             raise FilesystemSourceError("filesystem revision lacks root identity")
         self.revision = revision
+        if policy is not None:
+            if type(policy) is not FilesystemContentPolicy:
+                raise FilesystemSourceError("filesystem content policy is invalid")
+            try:
+                policy = policy.validated_snapshot(revision)
+            except FilesystemPolicyError as exc:
+                raise FilesystemSourceError("filesystem content policy binding is invalid") from exc
+        self._policy = policy
+        self._policy_bound = policy
+        self._policy_identity = (policy.version, policy.digest) if policy is not None else None
+        # A self-hashed caller record is not approval authority. Until an
+        # authoritative policy verifier exists, real-target content is denied.
+        self._fixture_policy = fixture_policy
+        if policy is not None:
+            paths = [entry.relative_path.casefold() for entry in revision.manifest]
+            if len(paths) != len(set(paths)):
+                raise FilesystemSourceError("filesystem revision paths are case ambiguous")
         self._revision_entries = {entry.relative_path: entry for entry in revision.manifest}
         if os.name != "posix" or not all(
             hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
@@ -858,6 +928,7 @@ class LinuxFilesystemBackupSource:
     def _validate_target(self, target: BackupTarget) -> None:
         if not isinstance(target, BackupTarget):
             raise FilesystemSourceError("backup target is invalid")
+        self._validate_policy()
         expected_source_reference = filesystem_source_reference(
             self.root,
             tenant_id=self.revision.tenant_id,
@@ -871,6 +942,30 @@ class LinuxFilesystemBackupSource:
             or target.source_reference != expected_source_reference
         ):
             raise FilesystemSourceError("backup target is not bound to the filesystem root")
+
+    def _validate_policy(self) -> None:
+        identity = (self._policy.version, self._policy.digest) if self._policy is not None else None
+        if self._policy is not self._policy_bound or identity != self._policy_identity:
+            raise FilesystemSourceError("filesystem content policy changed during capture")
+        if self._policy is not None:
+            try:
+                self._policy.validate_scope(self.revision)
+            except FilesystemPolicyError as exc:
+                raise FilesystemSourceError("filesystem content policy binding is invalid") from exc
+
+    def _policy_classification_for(self, relative_path: str) -> str:
+        self._validate_policy()
+        if self._policy is None or not self._fixture_policy or relative_path == ".":
+            return "UNKNOWN_UNAPPROVED"
+        return self._policy.classification_for(relative_path)
+
+    def _policy_permits(self, relative_path: str) -> bool:
+        classification = self._policy_classification_for(relative_path)
+        return (
+            self._policy is not None
+            and classification in CONTENT_DATA_CLASSES
+            and classification in self._policy._allowed_index
+        )
 
     def _check_root_identity(self) -> None:
         try:
@@ -898,6 +993,7 @@ class LinuxFilesystemBackupSource:
             root_metadata,
             entry_type=FilesystemEntryType.DIRECTORY,
             classification=FilesystemEntryClass.SAFE_DIRECTORY,
+            policy_class="MANIFEST_METADATA",
         )
         self._validate_revision_entry(root_entry)
         seen_paths = {root_entry.relative_path}
@@ -945,6 +1041,7 @@ class LinuxFilesystemBackupSource:
                         before,
                         entry_type=FilesystemEntryType.DIRECTORY,
                         classification=FilesystemEntryClass.SAFE_DIRECTORY,
+                        policy_class=expected.policy_class,
                     )
                     != expected
                 ):
@@ -967,6 +1064,7 @@ class LinuxFilesystemBackupSource:
                             entry_type=FilesystemEntryType.SYMLINK,
                             classification=FilesystemEntryClass.SYMLINK_DENIED,
                             symlink_target=_readlink_at(directory_fd, name),
+                            policy_class="PROHIBITED",
                         )
                     elif stat.S_ISDIR(metadata.st_mode):
                         excluded = _is_secret_path(relative_path) or self._baseline_excludes_secret(
@@ -980,6 +1078,11 @@ class LinuxFilesystemBackupSource:
                                 FilesystemEntryClass.SECRET_EXCLUDED
                                 if excluded
                                 else FilesystemEntryClass.SAFE_DIRECTORY
+                            ),
+                            policy_class=(
+                                "SECRET_EXCLUDED"
+                                if excluded
+                                else self._policy_classification_for(relative_path)
                             ),
                         )
                         if not excluded:
@@ -1012,22 +1115,36 @@ class LinuxFilesystemBackupSource:
                 metadata,
                 entry_type=FilesystemEntryType.SPECIAL,
                 classification=FilesystemEntryClass.SPECIAL_FILE_DENIED,
+                policy_class="PROHIBITED",
             )
+        policy_class = self._policy_classification_for(relative_path)
         if os.name == "posix" and metadata.st_nlink > 1:
             classification = FilesystemEntryClass.HARDLINK_DENIED
+            policy_class = "PROHIBITED"
         elif _is_secret_path(relative_path) or self._baseline_excludes_secret(relative_path):
             classification = FilesystemEntryClass.SECRET_EXCLUDED
-        elif _is_config_path(relative_path):
+            policy_class = "SECRET_EXCLUDED"
+        elif _is_config_path(relative_path) and not self._policy_permits(relative_path):
             classification = FilesystemEntryClass.CONFIG_METADATA_ONLY
         elif metadata.st_size > self.limits.max_file_bytes:
             classification = FilesystemEntryClass.OVERSIZED_DENIED
+            policy_class = "PROHIBITED"
         else:
-            classification = FilesystemEntryClass.SAFE_FILE
+            classification = (
+                FilesystemEntryClass.SAFE_FILE
+                if self._policy_permits(relative_path)
+                else (
+                    FilesystemEntryClass.UNKNOWN_UNAPPROVED
+                    if policy_class == "UNKNOWN_UNAPPROVED"
+                    else FilesystemEntryClass.POLICY_EXCLUDED
+                )
+            )
         return _entry_from_stat(
             relative_path,
             metadata,
             entry_type=FilesystemEntryType.FILE,
             classification=classification,
+            policy_class=policy_class,
         )
 
     def _validate_readable_entry(self, target: BackupTarget, entry: FilesystemEntry) -> None:
@@ -1042,6 +1159,8 @@ class LinuxFilesystemBackupSource:
             or entry.classification is not FilesystemEntryClass.SAFE_FILE
             or baseline.classification != "included"
             or baseline.sha256 is None
+            or _is_secret_path(entry.relative_path)
+            or not self._policy_permits(entry.relative_path)
         ):
             raise FilesystemSourceError("filesystem entry is not readable")
         if entry.sha256 is not None and entry.sha256 != baseline.sha256:
@@ -1069,6 +1188,7 @@ class LinuxFilesystemBackupSource:
         while chunk := _read_block(
             descriptor, block_bytes or self.limits.chunk_bytes, self.limits.chunk_bytes
         ):
+            self._validate_policy()
             budget.account(len(chunk))
             total += len(chunk)
             if total > self.limits.max_file_bytes:
@@ -1077,8 +1197,10 @@ class LinuxFilesystemBackupSource:
             contains_secret = scanner.feed(chunk) or contains_secret
             if consume is not None:
                 consume(chunk)
+        contains_secret = scanner.finish() or contains_secret
         _validate_file_identity(entry, os.fstat(descriptor))
         self._check_root_identity()
+        self._validate_policy()
         if total != before.st_size:
             raise FilesystemSourceError("filesystem file changed during capture")
         hexdigest = digest.hexdigest()
@@ -1159,6 +1281,7 @@ class LinuxFilesystemBackupSource:
             os.lseek(descriptor, 0, os.SEEK_SET)
             remaining = total
             for offset in range(0, len(block_digests), 32):
+                self._validate_policy()
                 self._check_root_identity()
                 _validate_file_identity(entry, os.fstat(descriptor))
                 block = _read_block(
@@ -1169,6 +1292,7 @@ class LinuxFilesystemBackupSource:
                     raise FilesystemSourceError("filesystem content changed during streaming")
                 remaining -= len(block)
                 for start in range(0, len(block), self.limits.chunk_bytes):
+                    self._validate_policy()
                     yield block[start : start + self.limits.chunk_bytes]
             if remaining or os.read(descriptor, 1):
                 raise FilesystemSourceError("filesystem file changed during capture")
@@ -1180,6 +1304,7 @@ class LinuxFilesystemBackupSource:
     def capture(self, target: BackupTarget) -> FilesystemCapture:
         """Capture a deterministic metadata manifest and per-file digests."""
 
+        self._validate_target(target)
         entries: list[FilesystemEntry] = []
         included_bytes = 0
         budget = _CaptureByteBudget(self.limits.max_total_bytes)
@@ -1188,7 +1313,11 @@ class LinuxFilesystemBackupSource:
                 contains_secret, size, digest = self._capture_file(target, entry, budget)
                 if contains_secret:
                     entries.append(
-                        replace(entry, classification=FilesystemEntryClass.SECRET_EXCLUDED)
+                        replace(
+                            entry,
+                            classification=FilesystemEntryClass.SECRET_EXCLUDED,
+                            policy_class="SECRET_EXCLUDED",
+                        )
                     )
                     continue
                 entry = replace(entry, size_bytes=size, sha256=digest)
@@ -1197,22 +1326,67 @@ class LinuxFilesystemBackupSource:
                     raise FilesystemSourceError("filesystem content differs from captured revision")
                 included_bytes += size
             entries.append(entry)
-        payload = "\n".join(
-            _canonical_entry_bytes(entry).decode("utf-8") for entry in entries
-        ).encode("utf-8")
-        return FilesystemCapture(
+        self._validate_target(target)
+        required = self._policy._required_paths if self._policy is not None else frozenset()
+        included = {
+            entry.relative_path
+            for entry in entries
+            if entry.entry_type is FilesystemEntryType.FILE
+            and entry.classification is FilesystemEntryClass.SAFE_FILE
+            and entry.sha256 is not None
+        }
+        required_file_excluded = len(required - included)
+        files = [entry for entry in entries if entry.entry_type is FilesystemEntryType.FILE]
+        included_file_count = len(included)
+        excluded_file_count = len(files) - included_file_count
+        unknown_unapproved_count = sum(
+            entry.policy_class == "UNKNOWN_UNAPPROVED" for entry in entries
+        )
+        counts = tuple(
+            sorted(
+                (
+                    classification.value,
+                    sum(entry.classification is classification for entry in entries),
+                )
+                for classification in FilesystemEntryClass
+            )
+        )
+        data_class_counts = tuple(
+            (data_class, sum(entry.policy_class == data_class for entry in entries))
+            for data_class in sorted(FILESYSTEM_DATA_CLASSES)
+        )
+        capture = FilesystemCapture(
             root=self.root.as_posix(),
             root_device=self._root_identity[0],
             root_inode=self._root_identity[1],
             entries=tuple(entries),
             included_bytes=included_bytes,
-            manifest_digest=hashlib.sha256(payload).hexdigest(),
+            manifest_digest="",
+            policy_version=self._policy.version if self._policy is not None else None,
+            policy_digest=self._policy.digest if self._policy is not None else None,
+            classification_counts=counts,
+            data_class_counts=data_class_counts,
+            included_file_count=included_file_count,
+            excluded_file_count=excluded_file_count,
+            unknown_unapproved_count=unknown_unapproved_count,
+            required_file_excluded=required_file_excluded,
+            required_files_complete=(
+                self._policy is not None
+                and self._fixture_policy
+                and bool(required)
+                and required_file_excluded == 0
+            ),
+        )
+        return replace(
+            capture, manifest_digest=hashlib.sha256(capture.canonical_manifest_bytes()).hexdigest()
         )
 
     def snapshot(self, target: BackupTarget) -> tuple[BackupComponent, ...]:
         """Compatibility snapshot for small fixtures; never use for large sites."""
 
+        self._validate_target(target)
         components: list[BackupComponent] = []
+        included_paths: set[str] = set()
         index = 0
         budget = _CaptureByteBudget(self.limits.max_total_bytes)
         for entry in self.iter_entries(target):
@@ -1232,7 +1406,10 @@ class LinuxFilesystemBackupSource:
                     payload=payload,
                 )
             )
+            included_paths.add(entry.relative_path)
             index += 1
+        if self._policy is not None and not self._policy._required_paths <= included_paths:
+            raise FilesystemSourceError("required filesystem content was excluded")
         if not components:
             raise FilesystemSourceError("filesystem source contains no safe files")
         return tuple(components)
@@ -1343,8 +1520,6 @@ def _validate_file_identity(entry: FilesystemEntry, metadata: os.stat_result) ->
 
 
 def _canonical_entry_bytes(entry: FilesystemEntry) -> bytes:
-    import json
-
     return json.dumps(
         entry.as_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")

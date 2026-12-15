@@ -4,15 +4,84 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from itertools import product
 
+# One vocabulary for JSON key redaction and source-content key recognition.
+# Secret fragments also classify compound identifiers such as service_password
+# and token_count, consistently with structured-data redaction.
+_SECRET_KEY_NAMES = (
+    b"passphrase",
+    b"password",
+    b"pass",
+    b"secret",
+    b"token",
+    b"api_key",
+    b"authorization",
+    b"cookie",
+    b"credential",
+    b"private_key",
+    b"access_token",
+    b"refresh_token",
+    b"session_token",
+)
 # Shared source-content credential vocabulary. The P03 mirror and P04
 # filesystem source must exclude the same named secrets.
+_SECRET_SOURCE_NAMES = (
+    b"password",
+    b"passphrase",
+    b"secret_key",
+    b"secret",
+    b"token",
+    b"api_key",
+    b"client_secret",
+    b"private_key",
+    b"private_token",
+    b"access_key",
+    b"refresh_key",
+    b"session_key",
+    b"auth_key",
+    b"security_key",
+    b"encryption_key",
+    b"signing_key",
+    b"cookie_key",
+    b"aws_access_key_id",
+    b"aws_secret_access_key",
+    b"database_url",
+    b"connection_string",
+    b"dsn",
+)
+
+
+def _name_pattern(names: tuple[bytes, ...]) -> bytes:
+    return rb"(?:" + b"|".join(rb"[_-]?".join(name.split(b"_")) for name in names) + rb")"
+
+
+def _name_variants(names: tuple[bytes, ...]) -> set[bytes]:
+    variants: set[bytes] = set()
+    for name in names:
+        parts = name.split(b"_")
+        for separators in product((b"", b"_", b"-"), repeat=len(parts) - 1):
+            value = parts[0]
+            for separator, part in zip(separators, parts[1:], strict=True):
+                value += separator + part
+            variants.add(value)
+    return variants
+
+
+SECRET_KEY_PATTERN_BYTES = _name_pattern(_SECRET_KEY_NAMES)
+_SECRET_SOURCE_NAMES_BYTES = rb"(?:db[_-]?)?" + _name_pattern(_SECRET_SOURCE_NAMES)
+_source_name_variants = _name_variants(_SECRET_SOURCE_NAMES)
+SECRET_IDENTIFIER_CORE_WORDS = frozenset(
+    _name_variants(_SECRET_KEY_NAMES)
+    | {prefix + name for prefix in (b"", b"db", b"db_", b"db-") for name in _source_name_variants}
+    | {b"passwd", b"dbpasswd", b"db_passwd", b"db-passwd"}
+)
 SECRET_IDENTIFIER_PATTERN_BYTES = (
-    rb"(?:db[_-]?)?(?:password|passphrase|secret(?:[_-]?key)?|token|api[_-]?key|"
-    rb"client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?key|"
-    rb"security[_-]?key|encryption[_-]?key|signing[_-]?key|cookie[_-]?key|"
-    rb"aws[_-]?access[_-]?key[_-]?id|aws[_-]?secret[_-]?access[_-]?key|"
-    rb"database[_-]?url|connection[_-]?string|dsn)"
+    rb"(?:"
+    + _SECRET_SOURCE_NAMES_BYTES
+    + rb"|(?<![a-z0-9_-])[a-z0-9_-]*"
+    + SECRET_KEY_PATTERN_BYTES
+    + rb"[a-z0-9_-]*)"
 )
 SECRET_PROVIDER_TOKEN_PATTERN_BYTES = (
     rb"(?i)(?:(?:sk|rk)_(?:live|test)_[a-z0-9]{16,}|"
@@ -24,21 +93,39 @@ _REFERENCE = re.compile(
     r"^(?:vault|secret|appcare-secret)://[a-z0-9][a-z0-9._/-]{2,240}$",
     re.IGNORECASE,
 )
-_JWT = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
-_JWT_LIKE = re.compile(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-_TOKEN_PREFIX = re.compile(
-    r"(?:gh[oprus]_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{8,}",
-    re.IGNORECASE,
+CREDENTIAL_IDENTIFIER_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+CREDENTIAL_TOKEN_PREFIXES_BYTES = (
+    b"gho_",
+    b"ghp_",
+    b"ghr_",
+    b"ghu_",
+    b"ghs_",
+    b"github_pat_",
+    b"xoxb-",
+    b"xoxa-",
+    b"xoxp-",
+    b"xoxr-",
+    b"xoxs-",
+    b"sk-",
 )
+CREDENTIAL_JWT_PATTERN_BYTES = rb"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+CREDENTIAL_TOKEN_PATTERN_BYTES = (
+    rb"(?:" + b"|".join(CREDENTIAL_TOKEN_PREFIXES_BYTES) + rb")[A-Za-z0-9_-]{8,}"
+)
+CREDENTIAL_VALUE_PATTERN_BYTES = (
+    rb"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|https?://[^\s/:]+:[^\s@]+@|"
+    + CREDENTIAL_TOKEN_PATTERN_BYTES
+    + rb"|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~-]{20,})"
+)
+_JWT = re.compile(r"^(?:" + CREDENTIAL_JWT_PATTERN_BYTES.decode("ascii") + r")$")
+_JWT_LIKE = re.compile(CREDENTIAL_JWT_PATTERN_BYTES.decode("ascii"))
+_TOKEN_PREFIX = re.compile(CREDENTIAL_TOKEN_PATTERN_BYTES.decode("ascii"), re.IGNORECASE)
 _CREDENTIAL_VALUE = re.compile(
-    r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|https?://[^\s/:]+:[^\s@]+@|"
-    r"(?:gh[oprus]_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{8,}|"
-    r"\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~-]{20,})",
+    CREDENTIAL_VALUE_PATTERN_BYTES.decode("ascii"),
     re.IGNORECASE,
 )
 _SECRET_KEY = re.compile(
-    r"(?:pass(?:word|phrase)?|secret|token|api[_-]?key|authorization|cookie|credential|"
-    r"private[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token)",
+    SECRET_KEY_PATTERN_BYTES.decode("ascii"),
     re.IGNORECASE,
 )
 _SECRET_SEGMENT = re.compile(
