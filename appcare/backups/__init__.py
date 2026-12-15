@@ -41,6 +41,7 @@ from .paths import (
     validate_read_only_source,
 )
 from .pipeline import BackupCoordinator, BackupError
+from .policy import FilesystemContentPolicy, FilesystemPolicyError, FilesystemPolicyRule
 from .stores import (
     FilesystemImmutableVault,
     InMemoryImmutableVault,
@@ -75,9 +76,12 @@ __all__ = [
     "EnvelopeEncryptor",
     "EnvelopeEncryptionError",
     "FilesystemCapture",
+    "FilesystemContentPolicy",
     "FilesystemEntry",
     "FilesystemEntryClass",
     "FilesystemEntryType",
+    "FilesystemPolicyError",
+    "FilesystemPolicyRule",
     "FilesystemSourceError",
     "FilesystemSourceLimits",
     "LinuxFilesystemBackupSource",

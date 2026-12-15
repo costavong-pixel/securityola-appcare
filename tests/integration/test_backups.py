@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
 import stat
@@ -93,6 +94,27 @@ def _encryptor() -> AesGcmEnvelopeEncryptor:
     return AesGcmEnvelopeEncryptor(b"c" * 32, key_reference="vault://appcare-test-key")
 
 
+@pytest.mark.parametrize("reference", ["filesystem://fixture", "  Filesystem://fixture  "])
+def test_filesystem_target_rejected_before_unmarked_source_snapshot(reference: str) -> None:
+    class UnexpectedSnapshot(SyntheticAppSource):
+        def snapshot(self, target: BackupTarget) -> tuple[BackupComponent, ...]:
+            self.calls += 1
+            raise AssertionError("filesystem snapshot must not be invoked")
+
+    source = UnexpectedSnapshot()
+    request = _request()
+    request = replace(request, target=replace(request.target, source_reference=reference))
+    with pytest.raises(BackupError, match="policy-bound streaming"):
+        BackupCoordinator().create_backup(
+            request,
+            source=source,
+            vault=InMemoryImmutableVault(request.destination),
+            encryptor=_encryptor(),
+            now=NOW,
+        )
+    assert source.calls == 0
+
+
 def _restore_target(
     tmp_path: Path,
     isolation_id: str,
@@ -117,6 +139,171 @@ def _restore_target(
         ),
         filesystem,
     )
+
+
+@pytest.mark.parametrize(
+    "expected", [("v1", "a" * 64), ("v1", "b" * 64), ("v2", "a" * 64), (None, None)]
+)
+def test_restore_requires_exact_filesystem_policy_binding(
+    tmp_path: Path, expected: tuple[str | None, str | None]
+) -> None:
+    destination = _destination()
+    original_vault = InMemoryImmutableVault(destination)
+    encryptor = _encryptor()
+    coordinator = BackupCoordinator()
+    outcome = coordinator.create_backup(
+        _request(destination=destination),
+        source=SyntheticAppSource(),
+        vault=original_vault,
+        encryptor=encryptor,
+        now=NOW,
+    )
+    assert outcome.healthy
+    original = original_vault.get(
+        "backup-beta04-1",
+        tenant_id="tenant-appcare-1",
+        application_id="appcare-test-app",
+        target_reference="target-appcare-test",
+    )
+    plaintext = encryptor.decrypt(original.envelope, associated_data=original.manifest_bytes)
+    manifest = replace(
+        original.manifest,
+        target=replace(original.manifest.target, source_reference="filesystem://fixture"),
+        filesystem_policy_version="v1",
+        filesystem_policy_digest="a" * 64,
+    )
+    envelope = encryptor.encrypt(plaintext, associated_data=manifest.canonical_bytes())
+    artifact = BackupArtifact.build(manifest, envelope)
+    decoder = FilesystemImmutableVault.__new__(FilesystemImmutableVault)
+    decoder.destination = destination
+    decoded = decoder._decode_artifact(
+        artifact.manifest_bytes,
+        envelope.canonical_bytes(),
+        artifact.artifact_digest.encode("ascii"),
+        backup_id="backup-beta04-1",
+        tenant_id="tenant-appcare-1",
+        application_id="appcare-test-app",
+        target_reference="target-appcare-test",
+    )
+    assert decoded.manifest == manifest
+    vault = InMemoryImmutableVault(destination)
+    vault.put(artifact, idempotency_key="policy-fixture")
+    target, _ = _restore_target(tmp_path, "p")
+    target = replace(
+        target, expected_policy_version=expected[0], expected_policy_digest=expected[1]
+    )
+    evidence = coordinator.restore_backup(
+        backup_id="backup-beta04-1",
+        vault=vault,
+        encryptor=encryptor,
+        target=target,
+        now=NOW,
+    )
+    if expected == ("v1", "a" * 64):
+        assert evidence.status == "restore_verified"
+    else:
+        assert evidence.status == "restore_failed"
+        assert not (target.root / "restored").exists()
+
+
+@pytest.mark.parametrize("marker", ["target", "component_kind", "component_source"])
+@pytest.mark.parametrize("reference", ["filesystem://fixture", "  Filesystem://fixture  "])
+def test_filesystem_manifest_requires_policy_on_construction_and_decode(
+    marker: str, reference: str
+) -> None:
+    destination = _destination()
+    vault = InMemoryImmutableVault(destination)
+    outcome = BackupCoordinator().create_backup(
+        _request(destination=destination),
+        source=SyntheticAppSource(),
+        vault=vault,
+        encryptor=_encryptor(),
+        now=NOW,
+    )
+    assert outcome.healthy
+    artifact = vault.get(
+        "backup-beta04-1",
+        tenant_id="tenant-appcare-1",
+        application_id="appcare-test-app",
+        target_reference="target-appcare-test",
+    )
+    manifest = artifact.manifest
+    if marker == "target":
+        target = replace(manifest.target, source_reference=reference)
+        components = manifest.components
+    else:
+        target = manifest.target
+        first = manifest.components[0]
+        if marker == "component_kind":
+            first = replace(first, kind="filesystem-file")
+        else:
+            first = replace(first, source_reference=reference)
+        components = (first, *manifest.components[1:])
+    with pytest.raises(ValueError, match="requires a policy"):
+        replace(manifest, target=target, components=components)
+    bound = replace(
+        manifest,
+        target=target,
+        components=components,
+        filesystem_policy_version="v1",
+        filesystem_policy_digest="a" * 64,
+    )
+    raw = bound.as_dict()
+    del raw["filesystem_policy"]
+    decoder = FilesystemImmutableVault.__new__(FilesystemImmutableVault)
+    decoder.destination = destination
+    with pytest.raises(VaultError, match="malformed"):
+        decoder._decode_artifact(
+            json.dumps(raw).encode(),
+            artifact.envelope.canonical_bytes(),
+            artifact.artifact_digest.encode(),
+            backup_id="backup-beta04-1",
+            tenant_id="tenant-appcare-1",
+            application_id="appcare-test-app",
+            target_reference="target-appcare-test",
+        )
+
+
+@pytest.mark.parametrize("target_has_policy", [False, True])
+def test_restore_rejects_filesystem_manifest_missing_binding_even_if_mutated(
+    tmp_path: Path,
+    target_has_policy: bool,
+) -> None:
+    destination = _destination()
+    vault = InMemoryImmutableVault(destination)
+    encryptor = _encryptor()
+    coordinator = BackupCoordinator()
+    assert coordinator.create_backup(
+        _request(destination=destination),
+        source=SyntheticAppSource(),
+        vault=vault,
+        encryptor=encryptor,
+        now=NOW,
+    ).healthy
+    artifact = vault.get(
+        "backup-beta04-1",
+        tenant_id="tenant-appcare-1",
+        application_id="appcare-test-app",
+        target_reference="target-appcare-test",
+    )
+    # Simulate an untrusted/corrupted object bypassing frozen dataclass construction.
+    object.__setattr__(
+        artifact.manifest,
+        "target",
+        replace(artifact.manifest.target, source_reference="filesystem://fixture"),
+    )
+    target, _ = _restore_target(tmp_path, "missing-policy")
+    if target_has_policy:
+        target = replace(target, expected_policy_version="v1", expected_policy_digest="a" * 64)
+    evidence = coordinator.restore_backup(
+        backup_id="backup-beta04-1",
+        vault=vault,
+        encryptor=encryptor,
+        target=target,
+        now=NOW,
+    )
+    assert evidence.status == "restore_failed"
+    assert not (target.root / "restored").exists()
 
 
 def test_complete_controlled_test_app_backup_and_isolated_restore(tmp_path: Path) -> None:
@@ -659,7 +846,7 @@ def test_restore_does_not_delete_preexisting_staging_on_mkdir_failure(tmp_path: 
         now=NOW,
     )
     assert outcome.healthy is True
-    restore_target, _ = _restore_target(tmp_path, "rehearsal-existing")
+    restore_target, _ = _restore_target(tmp_path, "existing")
     restore_root = restore_target.root
     staging = restore_root / "restore-staging" / "backup-beta04-1"
     staging.mkdir(parents=True)

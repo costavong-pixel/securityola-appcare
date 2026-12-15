@@ -560,6 +560,11 @@ class FilesystemImmutableVault:
                 )
                 for component in manifest_data["components"]
             )
+            policy_data = manifest_data.get("filesystem_policy")
+            if "filesystem_policy" in manifest_data and (
+                not isinstance(policy_data, dict) or set(policy_data) != {"version", "digest"}
+            ):
+                raise VaultError("persisted filesystem policy binding is malformed")
             manifest = BackupManifest(
                 manifest_data["backup_id"],
                 target,
@@ -571,6 +576,12 @@ class FilesystemImmutableVault:
                 datetime.fromisoformat(manifest_data["source_captured_at"]),
                 manifest_data["rpo_target_seconds"],
                 manifest_data["rto_target_seconds"],
+                filesystem_policy_version=(
+                    policy_data["version"] if policy_data is not None else None
+                ),
+                filesystem_policy_digest=(
+                    policy_data["digest"] if policy_data is not None else None
+                ),
             )
             envelope_data = json.loads(envelope_bytes.decode("utf-8"))
             envelope = EncryptedEnvelope(
