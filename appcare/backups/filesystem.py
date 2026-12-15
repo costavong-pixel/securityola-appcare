@@ -79,9 +79,24 @@ _DEFINE_SECRET_IDENTIFIER_PATTERN: Final = re.compile(
 )
 _SECRET_KEY_FRAGMENT_PATTERN: Final = re.compile(SECRET_KEY_PATTERN_BYTES, re.IGNORECASE)
 _SECRET_KEY_VALUE_PATTERN: Final = re.compile(
-    rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb")\s*[:=]\s*[^&\s\"']+"
+    rb"(?i)(?:"
+    + SECRET_IDENTIFIER_PATTERN_BYTES
+    + rb")[\"']?\s*(?:\]\s*)?(?::|=(?![=>]))\s*[\"']?[^&\s\"';,)}\]>/]+"
 )
+_SECRET_JSON_VALUE_PATTERN: Final = re.compile(
+    rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb")[\"']?\s*:\s*([\"'])(?=[^\"'])[^\"']{1,128}"
+)
+_SECRET_ARGUMENT_VALUE_PATTERN: Final = re.compile(
+    rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb")[\"']?\s*,\s*([\"'])(?=[^\"'])[^\"']{1,128}"
+)
+_SECRET_ARROW_VALUE_PATTERN: Final = re.compile(
+    rb"(?i)(?:"
+    + SECRET_IDENTIFIER_PATTERN_BYTES
+    + rb")[\"']?\s*\)*\s*=>\s*([\"'])(?=[^\"'])[^\"']{1,128}"
+)
+_PHP_LITERAL_CONCAT_PATTERN: Final = re.compile(rb"(['\"])(?:\s*\)\s*\.\s*\(\s*|\s*\.\s*)(['\"])")
 _DEFINE_SECRET_TAIL_BYTES: Final = 128
+_LITERAL_DETECTION_TAIL_BYTES: Final = 512
 _IDENTIFIER_BYTES: Final = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
@@ -260,6 +275,13 @@ class _ComputedKeyAssignmentScanner:
         self._define_dot_run = 0
         self._key_name = bytearray()
         self._key_secret = False
+        self._use_function_state = 0
+        self._use_function_token = bytearray()
+        self._use_function_previous = b""
+        self._destructure_property_pending = False
+        self._destructure_property_active = False
+        self._destructure_property_name = bytearray()
+        self._parse_str_active = False
         self._callable_variable = False
         self._foreach_as_pending = False
         self._foreach_target_active = False
@@ -395,6 +417,10 @@ class _ComputedKeyAssignmentScanner:
             elif self._state == "search" and byte in b"\r\n":
                 self._quote = None
             return False
+        if self._in_php is True and byte == ord("`"):
+            # PHP backticks execute a shell command. Their interpolation and
+            # delimiter rules are outside this bounded source recognizer.
+            return True
         if self._advance_php_token_context(byte):
             return True
         if byte == ord("/"):
@@ -417,11 +443,42 @@ class _ComputedKeyAssignmentScanner:
     def _advance_php_token_context(self, byte: int) -> bool:
         """Track foreach targets and reject opaque dynamic code execution."""
 
+        if self._observe_define_function_import(byte):
+            return True
+
+        if byte == ord(";"):
+            self._parse_str_active = False
+
         # Destructuring writes can target a secret-named variable without an
         # ordinary assignment token (for example, ``[$password] = $values``).
         # Retain only a bounded identifier tail while a destructuring target is
         # open, then carry its classification to the closing delimiter.
         if self._destructures:
+            property_operator_byte = False
+            if self._destructure_property_pending:
+                if byte == ord(">"):
+                    self._destructure_property_active = True
+                    self._destructure_property_name.clear()
+                    property_operator_byte = True
+                self._destructure_property_pending = False
+            if self._destructure_property_active and not property_operator_byte:
+                if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._destructure_property_name.append(normalized)
+                    del self._destructure_property_name[:-_DEFINE_SECRET_TAIL_BYTES]
+                    if _SECRET_KEY_FRAGMENT_PATTERN.search(self._destructure_property_name):
+                        close, _ = self._destructures[-1]
+                        self._destructures[-1] = (close, True)
+                elif byte in _WHITESPACE_BYTES:
+                    pass
+                else:
+                    self._destructure_property_active = False
+                    self._destructure_property_name.clear()
+                    if byte == ord("-"):
+                        self._destructure_property_pending = True
+            elif not self._destructure_property_active and byte == ord("-"):
+                self._destructure_property_pending = True
+
             if byte == ord("$"):
                 self._finish_destructure_variable()
                 self._destructure_variable = True
@@ -490,6 +547,14 @@ class _ComputedKeyAssignmentScanner:
             function_word = bytes(self._function_word)
             if not self._function_word_overflow and function_word in _OPAQUE_PHP_CALLS:
                 return True
+            if not self._function_word_overflow and function_word == b"parse_str":
+                self._parse_str_active = True
+            if (
+                self._parse_str_active
+                and not self._function_word_overflow
+                and function_word == b"base64_decode"
+            ):
+                return True
             self._lex_word.clear()
             self._function_word.clear()
             self._function_word_overflow = False
@@ -499,12 +564,50 @@ class _ComputedKeyAssignmentScanner:
                 self._foreach_as_pending = True
             self._lex_word.clear()
             self._function_gap = bool(self._function_word)
+        elif byte == ord(">") and self._foreach_as_pending:
+            # Preserve the second foreach destination after the key/value
+            # separator (``foreach (...) as $key => $value``).
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
         else:
             self._foreach_as_pending = False
             self._lex_word.clear()
             self._function_word.clear()
             self._function_word_overflow = False
             self._function_gap = False
+        return False
+
+    def _observe_define_function_import(self, byte: int) -> bool:
+        """Reject imports that alias PHP's constant-writing ``define`` call."""
+
+        identifier = byte in _PHP_PROPERTY_BYTES or byte >= 128
+        if byte == ord("\\") and self._use_function_state >= 2:
+            self._use_function_token.append(byte)
+            del self._use_function_token[:-_DEFINE_SECRET_TAIL_BYTES]
+            return False
+        if identifier:
+            normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+            self._use_function_token.append(normalized)
+            del self._use_function_token[:-_DEFINE_SECRET_TAIL_BYTES]
+            return False
+        token = bytes(self._use_function_token)
+        self._use_function_token.clear()
+        if token:
+            if self._use_function_state == 0:
+                self._use_function_state = 1 if token == b"use" else 0
+            elif self._use_function_state == 1:
+                self._use_function_state = 2 if token == b"function" else 0
+                self._use_function_previous = b""
+            elif self._use_function_state == 2:
+                normalized_name = token.rsplit(b"\\", 1)[-1]
+                if self._use_function_previous == b"define" and token == b"as":
+                    return True
+                self._use_function_previous = normalized_name
+        if byte == ord(";"):
+            self._use_function_state = 0
+            self._use_function_previous = b""
         return False
 
     def _observe_foreach_target_name(self, byte: int) -> bool:
@@ -788,6 +891,8 @@ class _SecretContentScanner:
         self._quoted_key_concat_token = bytearray()
         self._quoted_key_concat_secret = False
         self._quoted_key_concat_unknown = False
+        self._literal_detection_tail = bytearray()
+        self._literal_detection_php_seen = False
 
     def feed(self, chunk: bytes) -> bool:
         """Consume one bounded chunk and report whether it contains a secret."""
@@ -806,8 +911,35 @@ class _SecretContentScanner:
             self._computed_keys.feed(source)
             or self._scan_assignments(source)
             or self._scan_quoted_keys(source)
+            or self._scan_concatenated_secret_values(source)
         )
         return self._found
+
+    def _scan_concatenated_secret_values(self, chunk: bytes) -> bool:
+        """Catch credential-bearing literals across PHP concatenation syntax.
+
+        The rolling window is deliberately bounded for streaming scans. The
+        main state machines retain unbounded expression context where needed;
+        this supplemental pass covers short literal joins, including grouped
+        fragments, without trusting PHP quote/comment state from another
+        recognizer.
+        """
+
+        window = bytes(self._literal_detection_tail) + chunk
+        self._literal_detection_php_seen |= b"<?" in window
+        if not self._literal_detection_php_seen:
+            self._literal_detection_tail = bytearray(window[-_LITERAL_DETECTION_TAIL_BYTES:])
+            return False
+        joined = _PHP_LITERAL_CONCAT_PATTERN.sub(b"", window)
+        self._literal_detection_tail = bytearray(window[-_LITERAL_DETECTION_TAIL_BYTES:])
+        if _SECRET_KEY_FRAGMENT_PATTERN.search(joined) is None:
+            return False
+        return bool(
+            _SECRET_KEY_VALUE_PATTERN.search(joined)
+            or _SECRET_JSON_VALUE_PATTERN.search(joined)
+            or _SECRET_ARGUMENT_VALUE_PATTERN.search(joined)
+            or _SECRET_ARROW_VALUE_PATTERN.search(joined)
+        )
 
     def _scan_assignments(self, chunk: bytes) -> bool:
         index = 0
@@ -1099,7 +1231,7 @@ class _SecretContentScanner:
                     continue
                 if self._quoted_key_state in (3, 5):
                     return True
-                if self._quoted_key_state not in (7, 10):
+                if self._quoted_key_state not in (7, 10, 15):
                     self._quoted_key_state = 0
             elif self._quoted_key_comment == 2:
                 if byte in (ord("\r"), ord("\n")):
@@ -1109,7 +1241,8 @@ class _SecretContentScanner:
                 if was_line_context and byte in (ord("\r"), ord("\n")):
                     self._quoted_key_comment = 0
                     self._quoted_key_comment_star = False
-                    self._quoted_key_state = 0
+                    if self._quoted_key_state != 15:
+                        self._quoted_key_state = 0
                     continue
                 if self._quoted_key_comment_star and byte == ord("/"):
                     self._quoted_key_comment = 0
@@ -1135,6 +1268,10 @@ class _SecretContentScanner:
                         self._quoted_key_concat_secret |= bool(
                             _SECRET_KEY_FRAGMENT_PATTERN.search(self._quoted_key_concat_token)
                         )
+                        if _SECRET_KEY_VALUE_PATTERN.search(
+                            self._quoted_key_concat_token
+                        ) or _SECRET_JSON_VALUE_PATTERN.search(self._quoted_key_concat_token):
+                            return True
                     continue
                 if self._quoted_key_concat_equal:
                     self._quoted_key_concat_equal = False
@@ -1224,6 +1361,10 @@ class _SecretContentScanner:
             elif self._quoted_key_state == 14:
                 if byte in _WHITESPACE_BYTES:
                     continue
+                if byte == ord(")"):
+                    # Keep grouped string literals eligible for a later
+                    # concatenation operator.
+                    continue
                 if byte == ord("."):
                     self._quoted_key_concat_stack.clear()
                     self._quoted_key_concat_quote = None
@@ -1248,8 +1389,32 @@ class _SecretContentScanner:
                     self._quoted_key_state = 1
                 else:
                     self._quoted_key_state = 0
+            elif self._quoted_key_state == 15:
+                if byte in _WHITESPACE_BYTES:
+                    continue
+                if byte in (ord("'"), ord('"')):
+                    self._quoted_key_quote = byte
+                    self._quoted_key_state = 16
+                elif byte == ord("/"):
+                    self._quoted_key_comment = 1
+                elif byte == ord("#"):
+                    self._quoted_key_comment = 2
+                elif byte in b");]}":
+                    self._quoted_key_state = 0
+                else:
+                    return True
+            elif self._quoted_key_state == 16:
+                if byte == self._quoted_key_quote:
+                    self._quoted_key_state = 0
+                elif byte not in _WHITESPACE_BYTES:
+                    return True
             elif self._quoted_key_state in (2, 6):
                 if byte in _WHITESPACE_BYTES:
+                    continue
+                elif byte == ord(",") and self._quoted_key_state == 2:
+                    # Setter calls may pass the credential name and value as
+                    # separate arguments across an arbitrarily long gap.
+                    self._quoted_key_state = 15
                     continue
                 elif byte == ord(".") and self._quoted_key_state == 2:
                     # A credential fragment can be assembled from adjacent

@@ -142,6 +142,29 @@ _PHP_PARSER_BYPASS_REPROS = (
     b"<?php [$cfg['password']] = ['fixture-value'];",
     b'<?php define(...["PASSWORD", "fixture-value"]);',
     b'<?php parse_str("password=fixture-value", $arr);',
+    b"<?php use function define as put; put('PASSWORD', 'fixture-value');",
+    b"<?php list($obj->password) = ['fixture-value'];",
+    b"<?php foreach (['fixture-value'] as $public => $password) {}",
+    b"<?php foreach (['fixture-value'] as $public => $cfg[$key]) {}",
+    b"<?php $cfg = [('pa') . ('ssword') => 'fixture-value'];",
+    b"<?php $x=`'`; $password = 'fixture';",
+    b'<?php $x=`"`; $password = "fixture";',
+    b"<?php $x=`printf \\'`; $password = 'fixture';",
+    b"<?php /* ' */ $cfg['password'] = 'fixture-value';",
+    b'<?php /* " */ $cfg["password"]="fixture-value";',
+    b"<?php # '\n $cfg['password'] = 'fixture-value';",
+    b'<?php // "\n $cfg["password"]="fixture-value";',
+    b"text's // <?php $cfg['password'] = 'fixture-value';",
+    b'<?php ?> " <?php $cfg["password"]="fixture-value";',
+    b"<?php $container->setParameter('database_password', 'literal-secret');",
+    b"<?php parse_str('pass' . 'word=fixture-value', $cfg);",
+    b"<?php parse_str(base64_decode('cGFzc3dvcmQ9Zml4dHVyZS12YWx1ZQ=='), $cfg);",
+    b'<?php json_decode(\'{"pass" . "word":"fixture-value"}\');',
+    b"<?php $container->setParameter('database_password'," + b" " * 600 + b"'fixture');",
+    b"<?php $cfg = [('pa') " + b" " * 600 + b". " + b" " * 600 + b"('ssword') => 'fixture-value'];",
+    b"<?php parse_str('pass' . " + b" " * 600 + b"'word=fixture-value', $cfg);",
+    b"<?php json_decode('{\"pass' . " + b" " * 600 + b'\'word":"fixture-value"}\');',
+    b"<?php " + b" " * 600 + b"$container->setParameter('database_password', 'fixture');",
 )
 
 
@@ -180,6 +203,7 @@ def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes)
         b"""<?php $config = ["public" . "_name" => "fixture-value", "title" => "Public"];""",
         b"<?php $cfg = [('public' . '_name') => 'fixture-value'];",
         b'<?php parse_str("public=label", $arr);',
+        b"<?php $container->setParameter('public_name', 'Public');",
     ],
 )
 def test_public_static_php_string_concatenations_remain_safe(content: bytes) -> None:
@@ -1403,6 +1427,7 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
         _PHP_PARSER_BYPASS_REPROS[14],
         _PHP_PARSER_BYPASS_REPROS[15],
         _PHP_PARSER_BYPASS_REPROS[16],
+        *(payload for index, payload in enumerate(_PHP_PARSER_BYPASS_REPROS) if index != 3),
     ),
 )
 def test_late_computed_context_assignments_release_no_stream_bytes(
