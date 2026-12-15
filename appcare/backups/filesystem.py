@@ -96,6 +96,16 @@ _PHP_ASSIGNMENT_PREFIXES: Final = frozenset(
 _UNICODE_CASE_TRANSLATION: Final = str.maketrans("\u0130\u0131\u017f\u212a", "iisk")
 _PHP_PROPERTY_BYTES: Final = _IDENTIFIER_BYTES - {ord("-")}
 _PHP_ASSIGNMENT_STARTS: Final = frozenset(operator[0] for operator in _PHP_COMPOUND_ASSIGNMENTS)
+_OPAQUE_PHP_CALLS: Final = frozenset(
+    {
+        b"assert",
+        b"call_user_func",
+        b"call_user_func_array",
+        b"eval",
+        b"forward_static_call",
+        b"forward_static_call_array",
+    }
+)
 
 
 class _CredentialValueScanner:
@@ -219,7 +229,8 @@ class _ComputedKeyAssignmentScanner:
     static; concatenation, calls, interpolation and variable keys are unknown.
     Unknown names become sensitive only on assignment, so reads remain usable.
     Delimiter storage is capped, and no expression or value bytes are retained.
-    Literal credential names remain the responsibility of the other scanners.
+    Literal array/property credential names remain with the other scanners;
+    literal define names are classified here before their value is consumed.
     """
 
     def __init__(self) -> None:
@@ -232,8 +243,24 @@ class _ComputedKeyAssignmentScanner:
         self._comment = 0
         self._star = False
         self._operator = b""
-        self._tag = False
         self._returned = False
+        self._heredoc_candidate = 0
+        self._in_php: bool | None = None
+        self._opening = False
+        self._closing = False
+        self._destructures: list[tuple[int, bool]] = []
+        self._search_word = b""
+        self._search_gap = False
+        self._key_define = False
+        self._define_name = bytearray()
+        self._define_secret = False
+        self._callable_variable = False
+        self._foreach_as_pending = False
+        self._foreach_target_active = False
+        self._lex_word = bytearray()
+        self._function_word = bytearray()
+        self._function_word_overflow = False
+        self._function_gap = False
 
     def feed(self, chunk: bytes) -> bool:
         for byte in chunk:
@@ -242,8 +269,50 @@ class _ComputedKeyAssignmentScanner:
         return False
 
     def _consume(self, byte: int) -> bool:
-        # Comments are gaps in a pending lvalue/operator/value, including when
-        # they contain closing delimiters or PHP tag-shaped bytes.
+        if byte != ord("<"):
+            self._heredoc_candidate = 0
+        # Before an explicit opening tag, tolerate tagless PHP fixtures but do
+        # not let HTML URL/comment punctuation conceal the first PHP section.
+        opening_allowed = self._in_php is not True
+        if opening_allowed and self._opening and byte == ord("?"):
+            self._in_php = True
+            self._state = "search"
+            self._comment = 0
+            self._quote = None
+            self._escape = self._star = self._returned = False
+            self._heredoc_candidate = 0
+            self._destructures.clear()
+            self._search_word = b""
+            self._callable_variable = False
+            self._foreach_as_pending = False
+            self._foreach_target_active = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        self._opening = opening_allowed and byte == ord("<")
+        if self._in_php is False:
+            return False
+        closing_allowed = self._quote is None and self._comment != 3
+        if closing_allowed and self._closing and byte == ord(">"):
+            self._in_php = False
+            self._state = "search"
+            self._comment = 0
+            self._heredoc_candidate = 0
+            self._destructures.clear()
+            self._search_word = b""
+            self._callable_variable = False
+            self._foreach_as_pending = False
+            self._foreach_target_active = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+            self._closing = False
+            return False
+        self._closing = closing_allowed and byte == ord("?")
+        # Block comments are gaps even when they contain closing delimiters or
+        # tag-shaped bytes. A line comment's real closing tag was handled above.
         if self._comment == 1:
             self._comment = 0
             if byte in b"/*":
@@ -261,7 +330,27 @@ class _ComputedKeyAssignmentScanner:
             else:
                 self._star = byte == ord("*")
             return False
+        if self._comment == 4:
+            if byte == ord("["):
+                self._comment = 0
+                if self._advance_php_token_context(byte):
+                    return True
+                return self._advance(byte)
+            self._comment = 0 if byte in b"\r\n" else 2
+            return False
         if self._quote is not None:
+            if self._state == "key" and self._key_define:
+                if byte == ord("\\"):
+                    # An escaped constant name needs runtime decoding; do not
+                    # treat it as an established public literal.
+                    self._literal = "unknown"
+                if byte != self._quote:
+                    self._define_name.append(byte)
+                    del self._define_name[:-_DEFINE_SECRET_TAIL_BYTES]
+                    self._define_secret |= bool(
+                        _SECRET_KEY_FRAGMENT_PATTERN.search(self._define_name)
+                        or _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(self._define_name)
+                    )
             if self._state == "value-quoted":
                 if byte != self._quote:
                     return True
@@ -279,28 +368,119 @@ class _ComputedKeyAssignmentScanner:
                 self._literal = "unknown"
             elif self._state == "search" and byte in b"\r\n":
                 self._quote = None
-            # HTML apostrophes must not conceal a following PHP opening tag.
-            if self._state == "search":
-                if self._tag and byte == ord("?"):
-                    self._quote = None
-                self._tag = byte == ord("<")
             return False
+        if self._advance_php_token_context(byte):
+            return True
         if byte == ord("/"):
             self._comment = 1
             return False
         if byte == ord("#"):
-            self._comment = 2
+            # PHP 8 attributes begin with #[; a hash comment starts only when
+            # the following byte proves this is not an attribute introducer.
+            self._comment = 4
             return False
+        if byte == ord("<"):
+            self._heredoc_candidate += 1
+            if self._heredoc_candidate == 3:
+                # Heredoc/nowdoc bodies have their own lexical rules. Refuse
+                # this source before release instead of letting body bytes
+                # spoof comments, strings, or PHP close tags.
+                return True
         return self._advance(byte)
+
+    def _advance_php_token_context(self, byte: int) -> bool:
+        """Track foreach targets and reject opaque dynamic code execution."""
+
+        if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+            if self._function_gap:
+                self._function_word.clear()
+                self._function_word_overflow = False
+                self._function_gap = False
+            normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+            if len(self._function_word) < 26:
+                self._function_word.append(normalized)
+            else:
+                self._function_word_overflow = True
+            if self._foreach_as_pending:
+                self._lex_word.append(normalized)
+                del self._lex_word[:-4]
+                if not b"list".startswith(self._lex_word):
+                    self._foreach_as_pending = False
+            else:
+                self._lex_word.append(normalized)
+                del self._lex_word[:-3]
+        elif byte in _WHITESPACE_BYTES:
+            if self._lex_word == b"as":
+                self._foreach_as_pending = True
+            self._lex_word.clear()
+            self._function_gap = bool(self._function_word)
+        elif byte == ord("$"):
+            if self._foreach_as_pending or self._lex_word == b"as":
+                self._foreach_target_active = True
+            self._foreach_as_pending = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        elif byte == ord("&"):
+            if self._foreach_as_pending or self._lex_word == b"as":
+                self._foreach_as_pending = True
+            self._lex_word.clear()
+            self._function_gap = bool(self._function_word)
+        elif byte == ord("[") and self._foreach_as_pending:
+            self._foreach_target_active = True
+            self._foreach_as_pending = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        elif byte == ord("(") and self._foreach_as_pending and self._lex_word == b"list":
+            self._foreach_target_active = True
+            self._foreach_as_pending = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        elif byte == ord("("):
+            function_word = bytes(self._function_word)
+            if not self._function_word_overflow and function_word in _OPAQUE_PHP_CALLS:
+                return True
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        elif byte in (ord("/"), ord("#")):
+            if self._lex_word == b"as":
+                self._foreach_as_pending = True
+            self._lex_word.clear()
+            self._function_gap = bool(self._function_word)
+        else:
+            self._foreach_as_pending = False
+            self._lex_word.clear()
+            self._function_word.clear()
+            self._function_word_overflow = False
+            self._function_gap = False
+        return False
 
     def _begin_key(self, close: int) -> None:
         self._state = "key"
         self._stack = bytearray((close,))
         self._literal = "start"
+        self._key_define = False
+        self._define_name.clear()
+        self._define_secret = False
+        self._callable_variable = False
 
     def _advance(self, byte: int) -> bool:
         if self._state == "key":
-            if byte in (ord("'"), ord('"')):
+            if byte == ord(",") and self._key_define and len(self._stack) == 1:
+                # A computed define name is an unknown destination, just like
+                # a computed lvalue. Wait for its nonempty second argument.
+                self._unknown = self._literal == "unknown" or self._define_secret
+                self._stack.clear()
+                self._state = "value" if self._unknown else "search"
+                self._key_define = False
+            elif byte in (ord("'"), ord('"'), ord("`")):
                 self._quote = byte
                 self._literal = "quoted" if self._literal == "start" else "unknown"
             elif byte in b"[({":
@@ -322,9 +502,32 @@ class _ComputedKeyAssignmentScanner:
                     self._literal = "unknown"
             return False
         if byte in _WHITESPACE_BYTES:
+            if self._state == "search" and self._search_word:
+                self._search_gap = True
             return False
         if self._state == "search":
-            if byte == ord("$"):
+            if byte in _PHP_PROPERTY_BYTES:
+                if self._search_gap:
+                    self._search_word = b""
+                self._search_gap = False
+                # Keep one more byte than the longest keyword (define). An
+                # overlong identifier's retained suffix can never equal it.
+                self._search_word = (self._search_word + bytes((byte,)))[-7:]
+                return False
+            if byte == ord("(") and self._search_word.lower() == b"define":
+                self._unknown = False
+                self._begin_key(ord(")"))
+                self._key_define = True
+            elif (byte == ord("[") and not self._returned) or (
+                byte == ord("(") and self._search_word.lower() == b"list"
+            ):
+                if len(self._destructures) == 128:
+                    return True
+                self._destructures.append((ord("]") if byte == ord("[") else ord(")"), False))
+            elif self._destructures and byte == self._destructures[-1][0]:
+                _, self._unknown = self._destructures.pop()
+                self._state = "after"
+            elif byte == ord("$"):
                 self._state = "variable"
                 self._unknown = False
             elif byte == ord("[") and self._returned:
@@ -336,19 +539,23 @@ class _ComputedKeyAssignmentScanner:
                 self._unknown = False
                 self._operator = b"-"
                 self._state = "operator"
-            elif byte in (ord("'"), ord('"')):
+            elif byte in (ord("'"), ord('"'), ord("`")):
                 self._quote = byte
+            self._search_word = b""
+            self._search_gap = False
             self._returned = byte == ord(")")
             return False
         if self._state == "variable":
             if byte == ord("$"):
                 self._unknown = True
+                self._callable_variable = False
                 return False
             if byte == ord("{"):
                 self._begin_key(ord("}"))
                 return False
             if byte in _PHP_PROPERTY_BYTES or byte >= 128:
                 self._state = "name"
+                self._callable_variable = True
                 return False
         elif self._state == "name":
             if byte in _PHP_PROPERTY_BYTES or byte >= 128:
@@ -367,6 +574,28 @@ class _ComputedKeyAssignmentScanner:
                 self._state = "name"
                 return False
         elif self._state == "after":
+            if self._foreach_target_active and byte == ord("="):
+                if self._unknown:
+                    return True
+                self._foreach_target_active = False
+                self._foreach_as_pending = True
+                self._state = "search"
+                self._operator = b""
+                return False
+            if self._foreach_target_active and byte in b",):":
+                if self._unknown:
+                    return True
+                self._foreach_target_active = False
+            if byte == ord("(") and self._callable_variable:
+                self._begin_key(ord(")"))
+                self._key_define = True
+                return False
+            self._callable_variable = False
+            if self._destructures and byte in b",])":
+                close, unknown = self._destructures[-1]
+                self._destructures[-1] = (close, unknown or self._unknown)
+                self._state = "search"
+                return self._advance(byte)
             if byte == ord("["):
                 self._begin_key(ord("]"))
                 return False
@@ -424,18 +653,6 @@ class _SecretContentScanner:
         self._credentials = _CredentialValueScanner()
         self._computed_keys = _ComputedKeyAssignmentScanner()
         self._source_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self._identifier = bytearray()
-        self._identifier_overflow = False
-        self._waiting_for_open = False
-        self._pending_comment_slash = False
-        self._line_comment = False
-        self._block_comment = False
-        self._block_comment_star = False
-        self._in_define_call = False
-        self._define_depth = 0
-        self._quote: int | None = None
-        self._escaped = False
-        self._call_tail = b""
         self._found = False
         self._assignment_state = 0
         self._assignment_operator = b""
@@ -492,7 +709,6 @@ class _SecretContentScanner:
         self._found = (
             self._computed_keys.feed(source)
             or self._scan_assignments(source)
-            or self._scan_define_calls(source)
             or self._scan_quoted_keys(source)
         )
         return self._found
@@ -1139,129 +1355,6 @@ class _SecretContentScanner:
         self._assignment_token.clear()
         self._assignment_token_overflow = False
         self._assignment_token_secret = False
-
-    def _scan_define_calls(self, chunk: bytes) -> bool:
-        segment_start = 0
-        index = 0
-        while index < len(chunk):
-            byte = chunk[index]
-            if self._in_define_call:
-                if self._quote is not None:
-                    if self._escaped:
-                        self._escaped = False
-                    elif byte == ord("\\"):
-                        self._escaped = True
-                    elif byte == self._quote:
-                        self._quote = None
-                elif self._consume_comment(byte):
-                    pass
-                elif byte in (ord("'"), ord('"')):
-                    self._quote = byte
-                elif byte == ord("("):
-                    self._define_depth += 1
-                elif byte == ord(")"):
-                    self._define_depth -= 1
-                    if self._define_depth == 0:
-                        call_window = self._call_tail + chunk[segment_start:index]
-                        if _DEFINE_SECRET_IDENTIFIER_PATTERN.search(call_window):
-                            return True
-                        self._in_define_call = False
-                        self._quote = None
-                        self._escaped = False
-                        self._call_tail = b""
-                        index += 1
-                        segment_start = index
-                        continue
-                index += 1
-                continue
-
-            if self._waiting_for_open:
-                if self._consume_comment(byte):
-                    index += 1
-                    continue
-                if byte in _WHITESPACE_BYTES:
-                    index += 1
-                    continue
-                if byte == ord("("):
-                    self._waiting_for_open = False
-                    self._in_define_call = True
-                    self._define_depth = 1
-                    self._quote = None
-                    self._escaped = False
-                    self._call_tail = b""
-                    index += 1
-                    segment_start = index
-                    continue
-                self._waiting_for_open = False
-
-            if byte in _IDENTIFIER_BYTES:
-                if len(self._identifier) < len(b"define"):
-                    self._identifier.append(byte + 0x20 if ord("A") <= byte <= ord("Z") else byte)
-                else:
-                    self._identifier_overflow = True
-                index += 1
-                continue
-
-            is_define = not self._identifier_overflow and self._identifier == b"define"
-            self._identifier.clear()
-            self._identifier_overflow = False
-            if is_define:
-                if byte == ord("("):
-                    self._in_define_call = True
-                    self._define_depth = 1
-                    self._quote = None
-                    self._escaped = False
-                    self._call_tail = b""
-                    index += 1
-                    segment_start = index
-                    continue
-                if byte in _WHITESPACE_BYTES:
-                    self._waiting_for_open = True
-                elif byte == ord("/"):
-                    self._waiting_for_open = True
-                    self._pending_comment_slash = True
-                elif byte == ord("#"):
-                    self._waiting_for_open = True
-                    self._line_comment = True
-            index += 1
-
-        if self._in_define_call:
-            call_window = self._call_tail + chunk[segment_start:]
-            if _DEFINE_SECRET_IDENTIFIER_PATTERN.search(call_window):
-                return True
-            self._call_tail = call_window[-_DEFINE_SECRET_TAIL_BYTES:]
-        return False
-
-    def _consume_comment(self, byte: int) -> bool:
-        """Ignore comment punctuation for call structure, retaining chunk state."""
-
-        if self._line_comment:
-            if byte in (ord("\r"), ord("\n")):
-                self._line_comment = False
-            return True
-        if self._block_comment:
-            if self._block_comment_star and byte == ord("/"):
-                self._block_comment = False
-                self._block_comment_star = False
-            else:
-                self._block_comment_star = byte == ord("*")
-            return True
-        if self._pending_comment_slash:
-            self._pending_comment_slash = False
-            if byte == ord("/"):
-                self._line_comment = True
-                return True
-            if byte == ord("*"):
-                self._block_comment = True
-                self._block_comment_star = False
-                return True
-        if byte == ord("/"):
-            self._pending_comment_slash = True
-            return True
-        if byte == ord("#"):
-            self._line_comment = True
-            return True
-        return False
 
 
 @dataclass(frozen=True, slots=True)
