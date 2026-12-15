@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -21,12 +22,26 @@ from appcare.backups.contracts import BackupBoundaryError
 
 
 def test_canonical_boundary_constants_are_exact() -> None:
-    boundary = BackupFilesystemBoundary.canonical()
+    expected = (
+        "/var/lib/securityola/appcare/backups",
+        "/var/log/securityola/appcare/backups",
+        "/etc/securityola/appcare/backups",
+        os.path.join(os.sep, "var", "tmp", "securityola", "appcare-backups").replace("\\", "/"),
+    )
+    constants = (BACKUP_ROOT, BACKUP_LOG_ROOT, BACKUP_CONFIG_ROOT, BACKUP_TMP_ROOT)
 
-    assert boundary.backup_root == BACKUP_ROOT
-    assert boundary.log_root == BACKUP_LOG_ROOT
-    assert boundary.config_root == BACKUP_CONFIG_ROOT
-    assert boundary.tmp_root == BACKUP_TMP_ROOT
+    assert tuple(os.fspath(path).replace("\\", "/") for path in constants) == expected
+
+    # These production roots are POSIX paths. WindowsPath does not consider
+    # them absolute, so exercise canonical boundary construction on POSIX only.
+    if os.name == "posix":
+        boundary = BackupFilesystemBoundary.canonical()
+        assert (
+            boundary.backup_root,
+            boundary.log_root,
+            boundary.config_root,
+            boundary.tmp_root,
+        ) == constants
 
 
 def test_required_paths_are_scoped_and_provider_prefixes_are_stable(tmp_path: Path) -> None:
