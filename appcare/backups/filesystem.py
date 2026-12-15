@@ -212,6 +212,207 @@ class _CredentialValueScanner:
         return False
 
 
+class _ComputedKeyAssignmentScanner:
+    """Exclude writes through keys whose names cannot be established statically.
+
+    This recognizer does not evaluate PHP. A single string or integer index is
+    static; concatenation, calls, interpolation and variable keys are unknown.
+    Unknown names become sensitive only on assignment, so reads remain usable.
+    Delimiter storage is capped, and no expression or value bytes are retained.
+    Literal credential names remain the responsibility of the other scanners.
+    """
+
+    def __init__(self) -> None:
+        self._state = "search"
+        self._unknown = False
+        self._stack = bytearray()
+        self._literal = "start"
+        self._quote: int | None = None
+        self._escape = False
+        self._comment = 0
+        self._star = False
+        self._operator = b""
+        self._tag = False
+        self._returned = False
+
+    def feed(self, chunk: bytes) -> bool:
+        for byte in chunk:
+            if self._consume(byte):
+                return True
+        return False
+
+    def _consume(self, byte: int) -> bool:
+        # Comments are gaps in a pending lvalue/operator/value, including when
+        # they contain closing delimiters or PHP tag-shaped bytes.
+        if self._comment == 1:
+            self._comment = 0
+            if byte in b"/*":
+                self._comment = 2 if byte == ord("/") else 3
+                return False
+            return self._advance(ord("/")) or self._consume(byte)
+        if self._comment == 2:
+            if byte in b"\r\n":
+                self._comment = 0
+            return False
+        if self._comment == 3:
+            if self._star and byte == ord("/"):
+                self._comment = 0
+                self._star = False
+            else:
+                self._star = byte == ord("*")
+            return False
+        if self._quote is not None:
+            if self._state == "value-quoted":
+                if byte != self._quote:
+                    return True
+                self._quote = None
+                self._state = "empty-tail"
+            elif self._escape:
+                self._escape = False
+            elif byte == ord("\\"):
+                self._escape = True
+            elif byte == self._quote:
+                self._quote = None
+                if self._state == "key" and self._literal == "quoted":
+                    self._literal = "done"
+            elif self._state == "key" and self._quote == ord('"') and byte == ord("$"):
+                self._literal = "unknown"
+            elif self._state == "search" and byte in b"\r\n":
+                self._quote = None
+            # HTML apostrophes must not conceal a following PHP opening tag.
+            if self._state == "search":
+                if self._tag and byte == ord("?"):
+                    self._quote = None
+                self._tag = byte == ord("<")
+            return False
+        if byte == ord("/"):
+            self._comment = 1
+            return False
+        if byte == ord("#"):
+            self._comment = 2
+            return False
+        return self._advance(byte)
+
+    def _begin_key(self, close: int) -> None:
+        self._state = "key"
+        self._stack = bytearray((close,))
+        self._literal = "start"
+
+    def _advance(self, byte: int) -> bool:
+        if self._state == "key":
+            if byte in (ord("'"), ord('"')):
+                self._quote = byte
+                self._literal = "quoted" if self._literal == "start" else "unknown"
+            elif byte in b"[({":
+                if len(self._stack) == 128:
+                    return True
+                self._stack.append(
+                    {ord("["): ord("]"), ord("("): ord(")"), ord("{"): ord("}")}[byte]
+                )
+                self._literal = "unknown"
+            elif byte == self._stack[-1]:
+                self._stack.pop()
+                if not self._stack:
+                    self._unknown |= self._literal == "unknown"
+                    self._state = "after"
+            elif byte not in _WHITESPACE_BYTES:
+                if byte in b"0123456789" and self._literal in ("start", "number"):
+                    self._literal = "number"
+                else:
+                    self._literal = "unknown"
+            return False
+        if byte in _WHITESPACE_BYTES:
+            return False
+        if self._state == "search":
+            if byte == ord("$"):
+                self._state = "variable"
+                self._unknown = False
+            elif byte == ord("[") and self._returned:
+                # Returned arrays can be writable too: factory()[computed].
+                self._unknown = False
+                self._begin_key(ord("]"))
+            elif byte == ord("-"):
+                # A returned object need not have a variable-shaped base.
+                self._unknown = False
+                self._operator = b"-"
+                self._state = "operator"
+            elif byte in (ord("'"), ord('"')):
+                self._quote = byte
+            self._returned = byte == ord(")")
+            return False
+        if self._state == "variable":
+            if byte == ord("$"):
+                self._unknown = True
+                return False
+            if byte == ord("{"):
+                self._begin_key(ord("}"))
+                return False
+            if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+                self._state = "name"
+                return False
+        elif self._state == "name":
+            if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+                return False
+            self._state = "after"
+            return self._advance(byte)
+        elif self._state == "property":
+            if byte == ord("{"):
+                self._begin_key(ord("}"))
+                return False
+            if byte == ord("$"):
+                self._unknown = True
+                self._state = "variable"
+                return False
+            if byte in _PHP_PROPERTY_BYTES or byte >= 128:
+                self._state = "name"
+                return False
+        elif self._state == "after":
+            if byte == ord("["):
+                self._begin_key(ord("]"))
+                return False
+            if byte == ord("=") and self._unknown:
+                self._state = "equal"
+                return False
+            if byte in _PHP_ASSIGNMENT_STARTS:
+                self._operator = bytes((byte,))
+                self._state = "operator"
+                return False
+        elif self._state == "operator":
+            operator = self._operator + bytes((byte,))
+            if operator in (b"->", b"?->"):
+                self._state = "property"
+                self._operator = b""
+                return False
+            if operator in _PHP_COMPOUND_ASSIGNMENTS:
+                self._state = "value" if self._unknown else "search"
+                self._operator = b""
+                return False
+            if operator in _PHP_ASSIGNMENT_PREFIXES or operator == b"?-":
+                self._operator = operator
+                return False
+        elif self._state == "equal":
+            if byte not in b"=>":
+                self._state = "value"
+                return self._advance(byte)
+        elif self._state == "value":
+            if byte in (ord("'"), ord('"')):
+                self._quote = byte
+                self._state = "value-quoted"
+                return False
+            return True
+        elif self._state == "empty-tail":
+            if byte == ord("?"):
+                self._state = "empty-close"
+                return False
+            if byte not in b";,)}]":
+                return True
+        elif self._state == "empty-close" and byte != ord(">"):
+            return True
+        self._state = "search"
+        self._operator = b""
+        return self._advance(byte)
+
+
 class _SecretContentScanner:
     """Scan bounded chunks, including long PHP ``define`` expressions.
 
@@ -221,6 +422,7 @@ class _SecretContentScanner:
 
     def __init__(self) -> None:
         self._credentials = _CredentialValueScanner()
+        self._computed_keys = _ComputedKeyAssignmentScanner()
         self._source_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._identifier = bytearray()
         self._identifier_overflow = False
@@ -288,7 +490,8 @@ class _SecretContentScanner:
             self._source_decoder.decode(chunk).translate(_UNICODE_CASE_TRANSLATION).encode("utf-8")
         )
         self._found = (
-            self._scan_assignments(source)
+            self._computed_keys.feed(source)
+            or self._scan_assignments(source)
             or self._scan_define_calls(source)
             or self._scan_quoted_keys(source)
         )
