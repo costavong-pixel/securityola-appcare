@@ -128,10 +128,32 @@ _PHP_COMPUTED_DEFINE_REPROS = (
     b"<?php \\define(($cfg[$key]), 'fixture-value');",
     b"<?php $f = 'define'; $f($key, 'fixture-value');",
 )
+
+
+def _php_unicode_escaped_decoder_callable() -> bytes:
+    escaped = b"".join(b"\\u{" + f"{byte:06x}".encode("ascii") + b"}" for byte in b"base64_decode")
+    return b'"' + escaped + b'"'
+
+
 _PHP_BASE64_CALLABLE_EXPRESSIONS = (
+    b"'base64_decode'",
     b"('base64_decode')",
     b"['base64_decode'][0]",
+    b"['base64_decode','public'][0]",
+    b"['public','base64_decode'][1]",
     b"array('base64_decode')[0]",
+    b"array('base64_decode','public')[0]",
+    b"array('public','base64_decode')[1]",
+    _php_unicode_escaped_decoder_callable(),
+)
+_PHP_BASE64_COMMENT_PREFIXES = (
+    b"<?php // '\n $x=base64_decode(",
+    b"<?php /* ' */ $x=base64_decode(",
+    b"<?php # '\n $x=base64_decode(",
+)
+_PHP_BASE64_HTML_PREFIXES = (
+    b"HTML ' left open <?php $x=base64_decode(",
+    b"<?php ?>HTML ' left open <?php $x=base64_decode(",
 )
 _PHP_BASE64_IGNORED_BYTES = (b"!", b"-", b"_", b"?", b" ")
 _PHP_BASE64_SYNTHETIC_CREDENTIALS = (
@@ -142,12 +164,17 @@ _PHP_BASE64_SYNTHETIC_CREDENTIALS = (
 )
 
 
-def _php_base64_callable_repro(expression: bytes, ignored: bytes, value: bytes) -> bytes:
+def _php_noisy_base64(ignored: bytes, value: bytes) -> bytes:
     encoded = base64.b64encode(value)
-    body = encoded.rstrip(b"=")
-    padding = encoded[len(body) :]
-    noisy = ignored.join(body[index : index + 3] for index in range(0, len(body), 3))
-    return b"<?php " + expression + b"('" + noisy + padding + b"');"
+    return ignored.join(encoded[index : index + 3] for index in range(0, len(encoded), 3))
+
+
+def _php_base64_callable_repro(expression: bytes, ignored: bytes, value: bytes) -> bytes:
+    return b"<?php " + expression + b"('" + _php_noisy_base64(ignored, value) + b"');"
+
+
+def _php_base64_prefixed_call_repro(prefix: bytes, ignored: bytes, value: bytes) -> bytes:
+    return prefix + b"'" + _php_noisy_base64(ignored, value) + b"');"
 
 
 _PHP_BASE64_CALLABLE_SPLIT_REPROS = tuple(
@@ -159,7 +186,28 @@ _PHP_BASE64_CALLABLE_REPROS = tuple(
     _php_base64_callable_repro(expression, ignored, credential)
     for expression in _PHP_BASE64_CALLABLE_EXPRESSIONS
     for ignored in _PHP_BASE64_IGNORED_BYTES
-    for credential in _PHP_BASE64_SYNTHETIC_CREDENTIALS
+    for credential in (_PHP_BASE64_SYNTHETIC_CREDENTIALS[0],)
+)
+_PHP_BASE64_SPECIAL_CREDENTIAL_REPROS = tuple(
+    _php_base64_callable_repro(_PHP_BASE64_CALLABLE_EXPRESSIONS[0], ignored, credential)
+    for ignored in _PHP_BASE64_IGNORED_BYTES
+    for credential in _PHP_BASE64_SYNTHETIC_CREDENTIALS[1:]
+)
+_PHP_BASE64_COMMENT_SPLIT_REPROS = tuple(
+    _php_base64_prefixed_call_repro(prefix, ignored, _PHP_BASE64_SYNTHETIC_CREDENTIALS[0])
+    for prefix in _PHP_BASE64_COMMENT_PREFIXES
+    for ignored in _PHP_BASE64_IGNORED_BYTES
+)
+_PHP_BASE64_COMMENT_REPROS = tuple(
+    _php_base64_prefixed_call_repro(prefix, ignored, credential)
+    for prefix in _PHP_BASE64_COMMENT_PREFIXES
+    for ignored in _PHP_BASE64_IGNORED_BYTES
+    for credential in (_PHP_BASE64_SYNTHETIC_CREDENTIALS[0],)
+)
+_PHP_BASE64_HTML_REPROS = tuple(
+    _php_base64_prefixed_call_repro(prefix, ignored, _PHP_BASE64_SYNTHETIC_CREDENTIALS[0])
+    for prefix in _PHP_BASE64_HTML_PREFIXES
+    for ignored in _PHP_BASE64_IGNORED_BYTES
 )
 _PHP_PARSER_RECENT_REPROS = (
     b"<?php $c->setParameter(value: ('fixture'), name : 'database_password');",
@@ -194,11 +242,15 @@ _PHP_PARSER_RECENT_REPROS = (
     b"<?php $c->setParameter(value: ('' . 123), name: 'database_password');",
     b"<?php $c->setParameter(value: ('' . chr(102)), name: 'database_password');",
     *_PHP_BASE64_CALLABLE_REPROS,
+    *_PHP_BASE64_SPECIAL_CREDENTIAL_REPROS,
+    *_PHP_BASE64_COMMENT_REPROS,
+    *_PHP_BASE64_HTML_REPROS,
     b"<?php $" + b"x" * 130 + b"='base64_decode'; $" + b"x" * 130 + b"('cGFzc3dvcmQ-9Zml4dHVyZQ');",
     b'{"p\\u0061ssword"' + b" " * 1024 + b':"fixture-value"}',
 )
 _PHP_PARSER_BYPASS_REPROS = (
     *_PHP_BASE64_CALLABLE_SPLIT_REPROS,
+    *_PHP_BASE64_COMMENT_SPLIT_REPROS,
     b'{"p\\u0061ssword":"fixture-value"}',
     b"""<?php $config = ["pass" . "word" => "fixture-value"];""",
     b"""<?php $config = ["pa" . "ssword" => "fixture-value"];""",
@@ -331,7 +383,6 @@ def test_long_fixture_split_positions_scale_with_significant_bytes() -> None:
         *_PHP_COMPUTED_OPAQUE_CALL_REPROS,
         *_PHP_COMPUTED_DESTRUCTURE_REPROS,
         *_PHP_COMPUTED_DEFINE_REPROS,
-        *_PHP_PARSER_BYPASS_REPROS,
     ),
 )
 def test_computed_assignment_context_regressions_at_every_split(content: bytes) -> None:
@@ -349,12 +400,26 @@ def test_reviewed_php_parser_bypasses_fail_closed_at_every_split(content: bytes)
     assert _scan_in_chunks(content, 1)
 
 
-@pytest.mark.parametrize("content", _PHP_BASE64_CALLABLE_REPROS)
+@pytest.mark.parametrize(
+    "content",
+    (
+        *_PHP_BASE64_CALLABLE_REPROS,
+        *_PHP_BASE64_SPECIAL_CREDENTIAL_REPROS,
+        *_PHP_BASE64_COMMENT_REPROS,
+        *_PHP_BASE64_HTML_REPROS,
+    ),
+)
 @pytest.mark.parametrize("chunk_size", [1, 3, 17, 65536])
-def test_php_literal_callable_base64_noise_is_detected_across_chunks(
+def test_php_decoder_callable_and_comment_noise_is_detected_across_chunks(
     content: bytes, chunk_size: int
 ) -> None:
     assert _scan_in_chunks(content, chunk_size)
+
+
+def test_php_literal_callable_name_overflow_fails_closed() -> None:
+    payload = b'<?php "' + b"public" * 700 + b'"(' + b"'public');"
+    scanner = _SecretContentScanner()
+    assert scanner.feed(payload)
 
 
 @pytest.mark.parametrize(
@@ -1724,14 +1789,16 @@ def test_late_computed_key_assignment_rejected_before_first_stream_byte(
 def test_reversed_named_argument_gap_larger_than_source_chunk_fails_closed(
     monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
+    # Keep the hostile gap just beyond the reader chunk to cover cross-chunk state.
+    chunk_bytes = 64 * 1024
     payload = (
         b"<?php $c->setParameter(value: 'fixture',"
-        + b" " * (1024 * 1024 + 2048)
+        + b" " * (chunk_bytes + 2048)
         + b"name: 'database_password');"
     )
     source, target, entry, memory = _memory_source(monkeypatch, payload)
-    source.limits = filesystem.FilesystemSourceLimits(chunk_bytes=1024 * 1024)
-    memory.short_read = 1024 * 1024
+    source.limits = filesystem.FilesystemSourceLimits(chunk_bytes=chunk_bytes)
+    memory.short_read = chunk_bytes
     if operation == "read":
         with pytest.raises(filesystem.FilesystemSourceError, match="excluded secret"):
             source.read_file(target, entry)
