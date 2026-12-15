@@ -32,6 +32,8 @@ _RAW_CREDENTIALS = (
     b"https://fixture:example@host.invalid/",
     b"Bearer " + b"a" * 20,
     b"password=fixture",
+    "const password\u00a0= 'fixture';".encode(),
+    "const password\ufeff= 'fixture';".encode(),
     b'{"password":" fixture"}',
     b"database_url='mysql://fixture:example@host.invalid/db'",
 )
@@ -54,6 +56,23 @@ _AMBIGUOUS_PHP = (
     b"<?php $cfg[$key] = 'fixture';",
     b"<?php $cfg[$indices['public']] = 'fixture';",
     b"<?php $cfg = ['pass'.'word' => 'fixture'];",
+    b"<?php $cfg = array(('password') => 'fixture');",
+    b"<?php $cfg = array('pass'.'word' => 'fixture');",
+    b"<?php $cfg = array(strtolower('PASSWORD') => 'fixture');",
+    b"<?php return ARRAY((('password')) => 'fixture');",
+    b"<?php return [('password') => 'fixture'];",
+    b"<?php return ['pass'.'word' => 'fixture'];",
+    b"<?php return [strtolower('PASSWORD') => 'fixture'];",
+    b"<?php configure(['pass'.'word' => 'fixture']);",
+    b"<?php return [get_key($cfg[$keys[$index]]) => 'fixture'];",
+    b"<?php $cfg = array( /* public */ 'pa'.'ssword' => 'fixture');",
+    b"<?php $cfg = array_combine(array('pass'.'word'), array('fixture'));",
+    b"<?php configure(name: 'password', value: 'fixture');",
+    b"<?php configure(value: 'fixture', name: 'password');",
+    b"<?php $obj->configure(name: /* public */ 'password', value: 'fixture');",
+    b"<?php App::configure(name: 'pa'.'ssword', value: 'fixture');",
+    b"<?php configure(name: $key, value: 'fixture');",
+    b"<?php configure(key: 'password', value: 'fixture');",
     b"<?php $cfg['pass'.'word'] = 'fixture';",
     b"<?php $obj->{$key} = 'fixture';",
     b"<?php ${'pass'.'word'} = 'fixture';",
@@ -107,6 +126,20 @@ _SAFE_CONTROLS = (
     b"<?php $password == 'public'; $password !== 'public';",
     b"<?php if ($password === '') { echo 'public'; }",
     b"<?php $cfg = ['public' => 'label'];",
+    b"<?php $cfg = array('public' => 'label');",
+    b"<?php return array('public' => 'label', 'count' => 3);",
+    b"<?php $cfg = array();",
+    b"<?php return array('ratio' => 1.5);",
+    b"<?php $cfg = array('public' => -1, 'scale' => +1.5e2);",
+    b"<?php return array(-1 => 'label', 1.5 => 'label');",
+    b"<?php render_page('value: label, name: public');",
+    b"<?php configure(name: 'public', value: 'name: public');",
+    b"<?php render_page(\"array(('public'))\");",
+    b"<?php configure(name: 'public', value: 'label');",
+    b"<?php configure(value: 'label', name: 'public');",
+    b"<?php configure(key: 'public', value: 'label');",
+    "const public_name\u00a0= 'label';".encode(),
+    "const public_name\ufeff= 'label';".encode(),
     b"<?php $cfg['public'] = 'label'; $cfg[123] = 'label';",
     b"<?php define('PUBLIC_NAME', 'label');",
     b"<?php define(strtolower('PUBLIC_NAME'), '');",
@@ -206,6 +239,39 @@ def test_unbounded_raw_candidates_and_php_gaps_cannot_escape_overlap(content: by
     assert _scan_in_chunks(content, 4093)
 
 
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "\u00a0",
+        "\u1680",
+        "\u2000",
+        "\u200a",
+        "\u2028",
+        "\u2029",
+        "\u202f",
+        "\u205f",
+        "\u3000",
+        "\ufeff",
+    ],
+)
+def test_unicode_named_assignment_gaps_exclude_at_every_byte_split(gap: str) -> None:
+    payload = ("const password" + gap + "= 'fixture';").encode()
+    for split in range(len(payload) + 1):
+        scanner = _SecretContentScanner()
+        assert scanner.feed(payload[:split]) or scanner.feed(payload[split:]) or scanner.finish()
+
+
+@pytest.mark.parametrize("gap", ["\u00a0", "\ufeff"])
+def test_long_unicode_whitespace_gap_cannot_escape_fixed_tail(gap: str) -> None:
+    scanner = _SecretContentScanner()
+    payload = ("const password" + gap * 10000 + "= 'fixture';").encode()
+    detected = False
+    for offset in range(0, len(payload), 4093):
+        detected = scanner.feed(payload[offset : offset + 4093]) or detected
+        _assert_bounded_scanner_state(scanner)
+    assert detected or scanner.finish()
+
+
 @pytest.mark.parametrize("operator", [b"=", b".=", b"??=", b"/=", b"**=", b"<<="])
 def test_secret_write_operators_exclude_nonempty_values(operator: bytes) -> None:
     assert _scan_in_chunks(b"<?php $password " + operator + b" 'fixture';", 1)
@@ -213,6 +279,7 @@ def test_secret_write_operators_exclude_nonempty_values(operator: bytes) -> None
 
 def _assert_bounded_scanner_state(scanner: _SecretContentScanner) -> None:
     assert len(scanner._raw_tail) <= filesystem._SCAN_WINDOW_BYTES
+    assert len(scanner._raw_decoder.getstate()[0]) <= 3
     assert len(scanner._tag_tail) <= 5
     assert len(scanner._statement) <= filesystem._PHP_STATEMENT_BYTES
     assert len(scanner._credentials._prefix) <= 12
@@ -248,6 +315,13 @@ def test_finalization_excludes_unterminated_php_before_release() -> None:
     assert not scanner.feed(b"<?php $public = 'unterminated")
     assert scanner.finish()
     assert scanner.feed(b"public")
+
+
+def test_incomplete_utf8_value_is_checked_during_finalization() -> None:
+    scanner = _SecretContentScanner()
+    assert not scanner.feed(b"password=\xe2")
+    assert scanner.finish()
+    assert not _scan_in_chunks(b"public data \xe2", 1)
 
 
 def test_secret_paths_preserve_existing_classification() -> None:
