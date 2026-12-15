@@ -142,8 +142,10 @@ _COMPUTED_PROPERTY: Final = re.compile(
 # that operator. Short, plain quoted member keys remain readable.
 _DYNAMIC_MEMBER: Final = re.compile(
     rb"\[\s*(?:[a-z_$][a-z0-9_$]*\s*(?:\]|[.(+*/?&|=-])|"
+    rb"[a-z_$][a-z0-9_$]*[\x80-\xff\\]|[\x80-\xff\\]|"
+    rb"[0-9][a-z0-9_.]*\s*[+*/%?&|^=!<>(-]|"
     rb"['\"][^'\"\\\]]{0,256}(?:\\|['\"]\s*(?:\+|/\*|//))|"
-    rb"[(`!~])",
+    rb"[(`!~])|(?:\b[a-z_$][a-z0-9_$]*|\])\s*\[\s*[0-9][a-z0-9_.]*\s*,",
     re.IGNORECASE,
 )
 _STREAM_VALIDATION_BYTES: Final = 64 * 1024
