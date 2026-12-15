@@ -78,6 +78,9 @@ _DEFINE_SECRET_IDENTIFIER_PATTERN: Final = re.compile(
     rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb"|(?:db[_-]?)?passwd|authorization)"
 )
 _SECRET_KEY_FRAGMENT_PATTERN: Final = re.compile(SECRET_KEY_PATTERN_BYTES, re.IGNORECASE)
+_SECRET_KEY_VALUE_PATTERN: Final = re.compile(
+    rb"(?i)(?:" + SECRET_IDENTIFIER_PATTERN_BYTES + rb")\s*[:=]\s*[^&\s\"']+"
+)
 _DEFINE_SECRET_TAIL_BYTES: Final = 128
 _IDENTIFIER_BYTES: Final = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
@@ -254,6 +257,9 @@ class _ComputedKeyAssignmentScanner:
         self._key_define = False
         self._define_name = bytearray()
         self._define_secret = False
+        self._define_dot_run = 0
+        self._key_name = bytearray()
+        self._key_secret = False
         self._callable_variable = False
         self._foreach_as_pending = False
         self._foreach_target_active = False
@@ -362,6 +368,15 @@ class _ComputedKeyAssignmentScanner:
                         _SECRET_KEY_FRAGMENT_PATTERN.search(self._define_name)
                         or _DEFINE_SECRET_IDENTIFIER_PATTERN.fullmatch(self._define_name)
                     )
+            elif self._state == "key" and not self._key_define and byte != self._quote:
+                if byte == ord("\\"):
+                    self._key_secret = True
+                else:
+                    normalized = byte + 0x20 if ord("A") <= byte <= ord("Z") else byte
+                    self._key_name.append(normalized)
+                    del self._key_name[:-_DEFINE_SECRET_TAIL_BYTES]
+                    self._key_secret |= bool(_SECRET_KEY_FRAGMENT_PATTERN.search(self._key_name))
+                    self._key_secret |= bool(_SECRET_KEY_FRAGMENT_PATTERN.search(self._key_name))
             if self._state == "value-quoted":
                 if byte != self._quote:
                     return True
@@ -513,6 +528,9 @@ class _ComputedKeyAssignmentScanner:
         self._key_define = False
         self._define_name.clear()
         self._define_secret = False
+        self._define_dot_run = 0
+        self._key_name.clear()
+        self._key_secret = False
         self._callable_variable = False
 
     def _finish_destructure_variable(self) -> None:
@@ -525,6 +543,15 @@ class _ComputedKeyAssignmentScanner:
 
     def _advance(self, byte: int) -> bool:
         if self._state == "key":
+            if self._key_define:
+                if byte == ord("."):
+                    self._define_dot_run += 1
+                    if self._define_dot_run == 3:
+                        # Argument unpacking can supply both define arguments
+                        # without a source-level comma. Reject the opaque call.
+                        return True
+                elif byte not in _WHITESPACE_BYTES:
+                    self._define_dot_run = 0
             if byte == ord(",") and self._key_define and len(self._stack) == 1:
                 # A computed define name is an unknown destination, just like
                 # a computed lvalue. Wait for its nonempty second argument.
@@ -548,6 +575,9 @@ class _ComputedKeyAssignmentScanner:
                 self._stack.pop()
                 if not self._stack:
                     self._unknown |= self._literal == "unknown"
+                    if self._key_secret and self._destructures:
+                        close, _ = self._destructures[-1]
+                        self._destructures[-1] = (close, True)
                     self._state = "after"
             elif byte not in _WHITESPACE_BYTES:
                 if byte in b"0123456789" and self._literal in ("start", "number"):
@@ -1140,6 +1170,10 @@ class _SecretContentScanner:
                         if byte == self._quoted_key_concat_stack[-1]:
                             self._quoted_key_concat_stack.pop()
                         continue
+                    if byte == ord(")"):
+                        # Parentheses may group an otherwise static key
+                        # concatenation: ``('pass' . 'word') => value``.
+                        continue
                     self._quoted_key_state = 0
                     continue
                 if not self._quoted_key_concat_stack and byte in b",;":
@@ -1161,6 +1195,8 @@ class _SecretContentScanner:
             elif self._quoted_key_state == 1:
                 decoded, consumed = self._decode_key_escape(byte)
                 self._append_quoted_key_token(decoded)
+                if _SECRET_KEY_VALUE_PATTERN.search(self._quoted_key_token):
+                    return True
                 if consumed:
                     continue
                 if byte in (ord("'"), ord('"')):
@@ -1183,6 +1219,8 @@ class _SecretContentScanner:
                     # text. A rolling tail and sticky classification prevent
                     # punctuation and long compound keys from hiding secrets.
                     self._append_quoted_key_token(bytes((byte,)))
+                    if _SECRET_KEY_VALUE_PATTERN.search(self._quoted_key_token):
+                        return True
             elif self._quoted_key_state == 14:
                 if byte in _WHITESPACE_BYTES:
                     continue
