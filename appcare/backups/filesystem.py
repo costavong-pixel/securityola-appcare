@@ -151,6 +151,8 @@ _PHP_DYNAMIC_CALLBACK_PATTERN: Final = re.compile(
     rb"(?!\s*" + _PHP_LITERAL_CALLBACK + rb"\s*[,)])",
     re.IGNORECASE,
 )
+_PHP_FOREACH_AS_BYTES: Final = rb"(?<![a-z0-9_$\\:>\x80-\xff])as\b(?!\s*:)"
+_PHP_FOREACH_TARGET_PATTERN: Final = re.compile(_PHP_FOREACH_AS_BYTES + rb"([^)]*)", re.IGNORECASE)
 _PHP_INDEX_PATTERN: Final = re.compile(rb"\[([^\[\]]*)\]")
 _PHP_LITERAL_INDEX_PATTERN: Final = re.compile(rb"\s*(?:" + _SIMPLE_LITERAL + rb"|[0-9]+)?\s*")
 _PHP_LITERAL_ITEM: Final = (
@@ -480,16 +482,38 @@ class _SecretContentScanner:
             return True
         if _PHP_DYNAMIC_CALLBACK_PATTERN.search(statement):
             return True
-        if re.search(rb"\bforeach\s*\(", statement, re.IGNORECASE):
-            for target in re.finditer(rb"\bas\b([^)]*)", statement, re.IGNORECASE):
-                indices = list(_PHP_INDEX_PATTERN.finditer(target.group(1)))
-                if target.group(1).count(b"[") != len(indices) or any(
-                    not _PHP_LITERAL_INDEX_PATTERN.fullmatch(match.group(1)) for match in indices
-                ):
-                    return True
         # Hide quoted data without changing offsets; metadata labels and
         # array syntax inside an ordinary string are not PHP argument tokens.
         syntax = _PHP_QUOTED_LITERAL_PATTERN.sub(lambda match: b" " * len(match.group()), statement)
+        for header in re.finditer(rb"\bforeach\s*\(", syntax, re.IGNORECASE):
+            target = _PHP_FOREACH_TARGET_PATTERN.search(syntax, header.end())
+            if target is None:
+                return True
+            binding = target.group(1)
+            variables = rb"\$[a-z_][a-z0-9_]*(?:\s*,\s*\$[a-z_][a-z0-9_]*)*\s*,?\s*"
+            prefix = rb"\s*(?:\$[a-z_][a-z0-9_]*\s*=>\s*)?"
+            simple_list = re.fullmatch(
+                prefix + rb"list\s*\(\s*" + variables, binding, re.IGNORECASE
+            )
+            simple_short = re.fullmatch(
+                prefix + rb"\[\s*" + variables + rb"\]\s*", binding, re.IGNORECASE
+            )
+            if simple_list:
+                if not syntax[target.end() + 1 :].lstrip().startswith(b")"):
+                    return True
+                continue
+            if simple_short:
+                continue
+            # Calls, parenthesized expressions, and nested destructuring
+            # end this bounded capture before the actual write target.
+            if b"(" in binding:
+                return True
+            original = statement[target.start(1) : target.end(1)]
+            indices = list(_PHP_INDEX_PATTERN.finditer(original))
+            if original.count(b"[") != len(indices) or any(
+                not _PHP_LITERAL_INDEX_PATTERN.fullmatch(match.group(1)) for match in indices
+            ):
+                return True
         literal_arrays = {
             match.start() for match in _PHP_LITERAL_CLASSIC_ARRAY_PATTERN.finditer(statement)
         }
@@ -505,7 +529,9 @@ class _SecretContentScanner:
         for match in _PHP_LITERAL_ARROW_KEY_PATTERN.finditer(statement):
             if syntax[match.start() : match.start() + 1].strip():
                 arrows.discard(match.end() - 2)
-        for match in re.finditer(rb"\bas\s+\$[a-z_][a-z0-9_]*\s*=>", syntax, re.IGNORECASE):
+        for match in re.finditer(
+            _PHP_FOREACH_AS_BYTES + rb"\s+\$[a-z_][a-z0-9_]*\s*=>", syntax, re.IGNORECASE
+        ):
             arrows.discard(match.end() - 2)
         if arrows:
             return True
