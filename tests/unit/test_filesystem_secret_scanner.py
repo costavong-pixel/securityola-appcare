@@ -823,7 +823,7 @@ def test_bounded_content_methods_preserve_legitimate_control(
 def test_exclusions_release_no_bytes_in_any_source_path(
     monkeypatch: pytest.MonkeyPatch, operation: str, payload: bytes
 ) -> None:
-    source, target, entry, memory = _memory_source(monkeypatch, payload, relative_path="public.js")
+    source, target, entry, memory = _memory_source(monkeypatch, payload, relative_path="public.txt")
     if operation == "capture":
         source.root = Path("/fixture")
         source._root_identity = (1, 1)
@@ -843,6 +843,66 @@ def test_exclusions_release_no_bytes_in_any_source_path(
                 emitted.append(chunk)
         assert emitted == []
     assert memory.closed
+
+
+@pytest.mark.parametrize("suffix", [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".JS"])
+@pytest.mark.parametrize("operation", ["read", "stream", "snapshot", "capture"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"/x/['pass'+'word']='fixture';",
+        b"Reflect.set(config, 'pass'+'word', 'fixture');",
+        b"Object.assign(config, Object.fromEntries([['pass'+'word','fixture']]));",
+        b"Reflect.set(config, 'password', 'fixture');",
+        b"Object.assign(config, Object.fromEntries([['password','fixture']]));",
+        b"const public_message = 'hello';",
+    ],
+)
+def test_executable_javascript_and_typescript_are_metadata_only(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, operation: str, payload: bytes
+) -> None:
+    source, target, entry, memory = _memory_source(
+        monkeypatch, payload, relative_path="public" + suffix
+    )
+    metadata_entry = source._classify_metadata(entry.relative_path, os.fstat(102))
+    assert metadata_entry.classification is filesystem.FilesystemEntryClass.CONFIG_METADATA_ONLY
+    monkeypatch.setattr(source, "iter_entries", lambda target: iter([metadata_entry]))
+    source.root = Path("/fixture")
+    source._root_identity = (1, 1)
+
+    def reject_open(*args: object) -> int:
+        raise AssertionError("metadata-only source must not open content")
+
+    monkeypatch.setattr(filesystem, "_open_relative_regular_file", reject_open)
+
+    if operation == "read":
+        with pytest.raises(filesystem.FilesystemSourceError, match="not readable"):
+            source.read_file(target, metadata_entry)
+    elif operation == "stream":
+        with pytest.raises(filesystem.FilesystemSourceError, match="not readable"):
+            tuple(source.iter_file_chunks(target, metadata_entry))
+    elif operation == "snapshot":
+        with pytest.raises(filesystem.FilesystemSourceError, match="no safe files"):
+            source.snapshot(target)
+    else:
+        capture = source.capture(target)
+        assert capture.entries == (metadata_entry,)
+        assert capture.entries[0].sha256 is None
+    assert memory.position == 0
+
+    # A forged safe classification must not bypass the path policy in any
+    # entry point, including those that normally skip metadata-only entries.
+    monkeypatch.setattr(source, "iter_entries", lambda target: iter([entry]))
+    with pytest.raises(filesystem.FilesystemSourceError, match="not readable"):
+        if operation == "read":
+            source.read_file(target, entry)
+        elif operation == "stream":
+            tuple(source.iter_file_chunks(target, entry))
+        elif operation == "snapshot":
+            source.snapshot(target)
+        else:
+            source.capture(target)
+    assert memory.position == 0
 
 
 @pytest.mark.parametrize(
